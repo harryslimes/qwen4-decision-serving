@@ -40,6 +40,21 @@ Eval nested, concurrency 1, two runs in a row (cold, then warm), TTFT from the I
 
 The p95 is the eval's 58-option menu, which falls back to Infernix's own prompt (state before options, so no reuse); menus of 52 or fewer options all go through `hf-prefix`.
 
+### Stable-first menus (`"cache_boundary_after": N`)
+
+voice-nav orders a menu stable-first: static menus and groups, then a volatile tail of per-turn shortcuts, Undo and Go back. That tail changes every turn, so the one boundary after all options never matched again (`cache 0`). Since 2026-12-13 a request may carry `"cache_boundary_after": N` (a non-negative integer; the shim checks it and passes it to Infernix with `hf-prefix` questions only; `infernix/0003-decide-cache-boundary-after.patch`, Infernix `bfa1dfa2` on branch `decide-cache-boundary` in `~/opt/infernix-src-decide-prefix`). Infernix then places an explicit cache boundary right after the first N option lines and keeps the one after all options, the same prompt bytes otherwise: a changed tail resumes from the stable head, a repeated tail from the whole menu. Without the field, or with N at or past the option count, the prompt is as before.
+
+`scripts/probe_cache_boundary.py`: 40 stable options, a 5-option tail and a state that change on every request, 40 requests, concurrency 1, a fresh menu per run, three runs each, TTFT and cache from the Infernix log:
+
+| | without the field (as before) | `cache_boundary_after: 40` |
+|---|---|---|
+| prompt tokens from cache | 0.0 % (0/40 requests hit) | 70.9 % (39/40; the first request of a menu is cold) |
+| TTFT p50 | 199-200 ms | 134 ms |
+| TTFT p95 | 201-203 ms | 143-150 ms |
+| correct (probe) | 40/40 | 40/40 |
+
+The same tail asked again with a new state resumes from the second boundary: 94.4 % from cache, TTFT 50-54 ms. eval nested, concurrency 1: 32/35 without the field and 32/35 with `--extra '{"cache_boundary_after":20}'`, the same three misses (the bytes are unchanged; only where snapshots are taken moves).
+
 ### More than 52 options
 
 The trained labels stop at `z`. A question with more than 52 options is asked with Infernix's own prompt and labels (`A`–`Z`, `a`–`z`, `0`–`9`, `AA`…, up to 256), as before the patch, and its answer says `"prompt": "infernix"`. The shim logs a `WARNING` line for each such question. The adapter never trained on those labels and reads lowercase ones as uppercase, so keep menus at 52 options or fewer (the voice-nav map does). `?prompt=infernix` asks every question that way, for comparison.
@@ -90,6 +105,15 @@ make -C ~/opt/infernix-decide-hf/build-native -j6 infernix-serve
 ```
 
 ## Rollback
+
+`cache_boundary_after` only (back to one boundary after all options): `INFERNIX_DIR` stays, but run the previous binary, kept as `build-native/apps/infernix-serve.d01b1650`:
+
+```sh
+scripts/stop.sh
+BIN=~/opt/infernix-src-decide-prefix/build-native/apps/infernix-serve.d01b1650 scripts/start.sh
+```
+
+The shim needs no change (the old build ignores the field). To undo it in history: `git revert -m 1 <merge commit of decide-cache-boundary>`.
 
 Prefix caching only (back to the byte-exact trained prompt, `"prompt": "hf"`, no prefix reuse):
 

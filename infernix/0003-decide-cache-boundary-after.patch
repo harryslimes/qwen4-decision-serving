@@ -1,0 +1,200 @@
+From bfa1dfa21a979bc1d8bce5d43c706d923d1a667c Mon Sep 17 00:00:00 2001
+From: jc2301 <jrlcolbourne@gmail.com>
+Date: Sun, 13 Dec 2026 15:08:16 +0000
+Subject: [PATCH] feat(serve): /v1/decide "cache_boundary_after": N, a
+ hf-prefix boundary after the stable options
+
+voice-nav orders a menu stable-first (static menus and groups, then a per-turn tail of shortcuts,
+Undo and Go back), so the tail changes every turn and the one boundary after all options never
+matched again. "cache_boundary_after": N adds an explicit prefix-cache boundary right after the
+first N option lines and keeps the one after all of them (both are explicit markers; the engine
+takes up to four per prompt): a request whose tail changed resumes from the stable head, one
+whose tail repeated from the whole menu. The rendered bytes do not change. Without the field, or
+with N at or past the option count, the prompt is as before; the other prompts ignore it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/serving.md              |  7 +++++-
+ src/serve/decide.cpp         | 42 ++++++++++++++++++++++++++++++++----
+ src/serve/decide.h           |  5 +++++
+ tests/test_decide_schema.cpp | 38 ++++++++++++++++++++++++++++++++
+ 4 files changed, 87 insertions(+), 5 deletions(-)
+
+diff --git a/docs/serving.md b/docs/serving.md
+index 516198c7..dfabee75 100644
+--- a/docs/serving.md
++++ b/docs/serving.md
+@@ -1206,7 +1206,12 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
+   and the closing line. Every state asked about the same menu then resumes from one cached prefix
+   (KV blocks and a recurrent-state snapshot), where `"hf"`, state first, shares nothing between two
+   states. It is not the trained prompt byte for byte, so measure the adapter on it; the response
+-  carries `"prompt": "hf-prefix"`.
++  carries `"prompt": "hf-prefix"`. With `"cache_boundary_after": N` (a non-negative integer;
++  `"hf-prefix"` only, ignored by the other prompts) a second boundary goes right after the first N
++  option lines, the same bytes otherwise: a client that orders its options stable-first (static
++  menus, then a per-turn tail) resumes from the stable head when only the tail changed, and from
++  the whole menu when the tail repeated. N at or past the option count is the default, one boundary
++  after all options; N = 0 puts the first one right after the instructions.
+ - **Option order is part of the prompt**: each option is shown under the label at its position, so
+   reordering options asks a different question.
+ - **`answer_mass`** is the declared labels' share of the whole next-token distribution. Near 1 the
+diff --git a/src/serve/decide.cpp b/src/serve/decide.cpp
+index 2adf6a5a..60ba7389 100644
+--- a/src/serve/decide.cpp
++++ b/src/serve/decide.cpp
+@@ -368,14 +368,23 @@ struct TrainedPrompt {
+     std::string question;
+     // The closing instruction.
+     std::string closing;
++    // The instructions and the first `cache_boundary_after` option lines (hf-prefix), and the
++    // option lines after them; `question` is `stable + "\n" + tail` when both are non-empty.
++    std::string stable;
++    std::string tail;
+ };
+ 
+-TrainedPrompt trained_prompt(const DecideQuestion& question, std::span<const DecideLabel> labels) {
++TrainedPrompt trained_prompt(const DecideQuestion& question, std::span<const DecideLabel> labels,
++                             std::optional<std::size_t> boundary_after = std::nullopt) {
+     std::vector<std::string> lines;
+     if (std::string instructions = trained_text(question.instructions); !instructions.empty()) {
+         lines.push_back(std::move(instructions));
+     }
++    // The line count once the first `boundary_after` options are written (a noul's undescribed
++    // option has no line).
++    std::size_t stable_lines = lines.size();
+     for (std::size_t i = 0; i < question.options.size(); ++i) {
++        if (boundary_after && i == *boundary_after) { stable_lines = lines.size(); }
+         const DecideOption& option = question.options[i];
+         const std::string& label   = labels[i].text;
+         switch (question.kind) {
+@@ -391,10 +400,16 @@ TrainedPrompt trained_prompt(const DecideQuestion& question, std::span<const Dec
+             break;
+         }
+     }
++    if (!boundary_after || *boundary_after >= question.options.size()) {
++        stable_lines = lines.size();
++    }
+     TrainedPrompt prompt;
+     for (std::size_t i = 0; i < lines.size(); ++i) {
+         if (i != 0) { prompt.question += '\n'; }
+         prompt.question += lines[i];
++        std::string& part = i < stable_lines ? prompt.stable : prompt.tail;
++        if (!part.empty()) { part += '\n'; }
++        part += lines[i];
+     }
+     if (question.kind == DecideKind::Noul) {
+         prompt.closing = "Answer " + labels[0].text + " or " + labels[1].text + " only.";
+@@ -485,6 +500,14 @@ DecideRequest parse_decide_request(const RequestJson& body, std::size_t alphabet
+             request.prompt = DecidePrompt::TrainedPrefix;
+         }
+     }
++    if (body.contains("cache_boundary_after") && !body.at("cache_boundary_after").is_null()) {
++        const Json& after = body.at("cache_boundary_after");
++        if (!after.is_number_integer() || after.get<std::int64_t>() < 0) {
++            bad_request("cache_boundary_after must be a non-negative integer (an option count)",
++                        "cache_boundary_after");
++        }
++        request.cache_boundary_after = static_cast<std::size_t>(after.get<std::int64_t>());
++    }
+     if (!body.contains("state") || body.at("state").is_null()) {
+         bad_request("missing required field: state", "state");
+     }
+@@ -535,7 +558,10 @@ std::vector<ChatTurn> decide_messages(const DecideRequest& request,
+         return ContentPart{.kind = ContentKind::Text, .text = std::move(text), .type_raw = "text"};
+     };
+     if (decide_trained(request.prompt)) {
+-        const TrainedPrompt parts = trained_prompt(question, labels);
++        const TrainedPrompt parts = trained_prompt(
++            question, labels,
++            request.prompt == DecidePrompt::TrainedPrefix ? request.cache_boundary_after
++                                                          : std::nullopt);
+         const std::string state   = trained_text(request.state);
+         std::vector<ChatTurn> messages(1);
+         messages[0].role = ChatRole::User;
+@@ -544,8 +570,16 @@ std::vector<ChatTurn> decide_messages(const DecideRequest& request,
+                 text_part(state + "\n\n" + parts.question + "\n" + parts.closing));
+             return messages;
+         }
+-        // The menu first, ending at an exact prefix-cache resume point, then the state.
+-        messages[0].content.push_back(text_part(parts.question + "\n\n"));
++        // The menu first, ending at an exact prefix-cache resume point, then the state. With
++        // `cache_boundary_after` the menu's stable head gets a resume point of its own, so a
++        // request whose tail options changed still resumes there: the same bytes, two boundaries.
++        if (!parts.stable.empty() && !parts.tail.empty()) {
++            messages[0].content.push_back(text_part(parts.stable + "\n"));
++            messages[0].content.back().cache_boundary_after = CacheBoundary{};
++            messages[0].content.push_back(text_part(parts.tail + "\n\n"));
++        } else {
++            messages[0].content.push_back(text_part(parts.question + "\n\n"));
++        }
+         messages[0].content.back().cache_boundary_after = CacheBoundary{};
+         messages[0].content.push_back(text_part(state + "\n" + parts.closing));
+         return messages;
+diff --git a/src/serve/decide.h b/src/serve/decide.h
+index c238a46e..a835c47e 100644
+--- a/src/serve/decide.h
++++ b/src/serve/decide.h
+@@ -140,6 +140,11 @@ struct DecideQuestion {
+ struct DecideRequest {
+     std::string model;
+     DecidePrompt prompt = DecidePrompt::Infernix;
++    // `"cache_boundary_after": N` (hf-prefix only, ignored otherwise): a prefix-cache boundary
++    // right after the first N option lines as well as the one after all of them, so a client that
++    // orders its options stable-first reuses the stable head when only the tail changes. N at or
++    // past the option count is the default, one boundary after all options.
++    std::optional<std::size_t> cache_boundary_after;
+     // JSON evidence (string, object or array), used when `parts` is empty.
+     RequestJson state;
+     // OpenAI content parts: evidence that may include images.
+diff --git a/tests/test_decide_schema.cpp b/tests/test_decide_schema.cpp
+index 00c865b1..c192c3df 100644
+--- a/tests/test_decide_schema.cpp
++++ b/tests/test_decide_schema.cpp
+@@ -532,6 +532,44 @@ void test_trained_prompt() {
+                       "Answer with the letter of the option that fits best (A to C) only.",
+               "hf-prefix: the menu first up to a cache boundary, then the state and closing");
+     }
++    {
++        Json split                    = choice;
++        split["prompt"]               = "hf-prefix";
++        split["cache_boundary_after"] = 1;
++        const DecideRequest request = parse_decide_request(split, 300);
++        const std::vector<ChatTurn> messages = decide_messages(
++            request, request.questions[0], trained->for_kind(request.questions[0].kind));
++        check(messages.size() == 1 && messages[0].content.size() == 3 &&
++                  messages[0].content[0].cache_boundary_after.has_value() &&
++                  messages[0].content[1].cache_boundary_after.has_value() &&
++                  !messages[0].content[2].cache_boundary_after.has_value() &&
++                  messages[0].content[0].text ==
++                      "Which team should handle this?\nA. billing: Refunds and invoices\n" &&
++                  messages[0].content[1].text == "B. tech: Bugs\nC. other\n\n" &&
++                  messages[0].content[2].text ==
++                      "Charged twice.\n"
++                      "Answer with the letter of the option that fits best (A to C) only.",
++              "cache_boundary_after: a boundary after the stable head and one after all options");
++        for (const int after : {3, 9}) {
++            split["cache_boundary_after"] = after;
++            const DecideRequest whole = parse_decide_request(split, 300);
++            check(decide_messages(whole, whole.questions[0],
++                                  trained->for_kind(whole.questions[0].kind))[0]
++                          .content.size() == 2,
++                  "cache_boundary_after at or past the option count: one boundary, as before");
++        }
++        split["cache_boundary_after"] = 0;
++        const DecideRequest head = parse_decide_request(split, 300);
++        const auto zero = decide_messages(head, head.questions[0],
++                                          trained->for_kind(head.questions[0].kind));
++        check(zero[0].content.size() == 3 &&
++                  zero[0].content[0].text == "Which team should handle this?\n",
++              "cache_boundary_after 0: the boundary right after the instructions");
++        split["cache_boundary_after"] = -1;
++        check(api_code(split) != "", "a negative cache_boundary_after is refused");
++        split["cache_boundary_after"] = "2";
++        check(api_code(split) != "", "a string cache_boundary_after is refused");
++    }
+     check(api_code([] { Json b = choice_body(2); b["prompt"] = "jev"; return b; }()) ==
+               "malformed_prompt",
+           "an unknown prompt is refused");
+-- 
+2.43.0
+

@@ -22,6 +22,11 @@ sends (`src/decide.ts`, protocol "jev"). This shim adds what the adapter's model
     from that menu's cached prefix instead of prefilling 2-3K tokens. The trained order puts the
     state (the user's words) first, so it never hits the cache. `--hf-prompt hf` restores the
     byte-exact trained order (no prefix reuse).
+  * `"cache_boundary_after": N` (request field, passed through with hf-prefix only): voice-nav
+    orders options stable-first (static menus and groups, then a per-turn tail of shortcuts, Undo
+    and Go back) and names the stable count; Infernix then adds a cache boundary right after the
+    first N options as well as the one after all of them, so a changed tail still resumes from the
+    stable head. Without it the boundary is after all options only.
   * `?prompt=infernix|hf|hf-prefix` asks every question with that prompt, for comparison.
   * `GET /v1/models` adds `max_options` (52, the trained labels) to each model and a `decide` note.
   * Base URL `/hf/v1` is an alias of the default, kept for older clients.
@@ -117,7 +122,9 @@ def decide_request(body: dict, prompt: str, calibrate: bool) -> tuple[int, dict]
     for name, group in groups.items():
         if not group:
             continue
-        status, res = ask(body, group, name, calibrate)
+        # cache_boundary_after (voice-nav's stable option count) only places hf-prefix's boundary.
+        sent = body if name == "hf-prefix" else {k: v for k, v in body.items() if k != "cache_boundary_after"}
+        status, res = ask(sent, group, name, calibrate)
         if status != 200:
             return status, res
         answers.update(res.get("answers", {}))
@@ -160,6 +167,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(400, {"error": {"message": "body is not JSON"}})
             if not isinstance(body, dict):
                 return self.send_json(400, {"error": {"message": "body must be a JSON object"}})
+            after = body.get("cache_boundary_after")
+            if after is not None and (type(after) is not int or after < 0):
+                return self.send_json(400, {"error": {"message": "cache_boundary_after must be a non-negative integer (an option count)",
+                                                      "param": "cache_boundary_after"}})
             params = urllib.parse.parse_qs(url.query)
             asked = params.get("prompt", [""])[0]
             prompt = asked if asked in ("infernix", "hf", "hf-prefix") else HF_PROMPT
@@ -183,6 +194,7 @@ class Handler(BaseHTTPRequestHandler):
                 "labels": "A-Z, then a-z: the adapter's trained labels and prompt texts (Infernix /v1/decide prompt=hf-prefix: menu first, prefix-cached)",
                 "wider": "more options (up to 256) are asked with Infernix's own prompt and labels; answer.prompt says which",
                 "option_keys": "as sent: choice and probabilities use the client's keys",
+                "cache_boundary_after": "optional request field N: a prefix-cache boundary after the first N options (order them stable-first) as well as after all of them",
                 "calibration": TEMPERATURE,
             }
             return self.send_json(200, models)
