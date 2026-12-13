@@ -44,6 +44,7 @@ function flatten(map: NavMap): NavMap {
 function mapFor(variant: string): NavMap {
   if (variant === 'flat') return flatten(buildMap(fixture.snapshot, fixture.catalog, { now: 0 }))
   if (variant === 'nested16') return buildMap(fixture.snapshot, fixture.catalog, { maxOptions: 16, now: 0 })
+  if (variant === 'nested52') return buildMap(fixture.snapshot, fixture.catalog, { maxOptions: 52, now: 0 })
   return buildMap(fixture.snapshot, fixture.catalog, { now: 0 })
 }
 
