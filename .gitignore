@@ -4,3 +4,4 @@ adapter/adapter_model.safetensors
 adapter/.cache/
 logs/
 __pycache__/
+infernix-src/

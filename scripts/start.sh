@@ -4,10 +4,14 @@
 # Needs ~30 GB free: the owner's 8093 server (Qwen4-35B-A3B-abliterated) must be stopped first.
 set -euo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd)
-BIN=${BIN:-$HOME/opt/infernix-qablate/build-native/apps/infernix-serve}
+# Infernix build: a0e95e01e + the decide-hf-prompt patch (/v1/decide "prompt": "hf"), built from
+# infernix-src/ (branch decide-hf-prompt). The shim sends "prompt": "hf", which the unpatched
+# ~/opt/infernix-qablate ignores, so roll the two back together (see README, Rollback).
+INFERNIX_DIR=${INFERNIX_DIR:-$HOME/opt/infernix-decide-hf}
+BIN=${BIN:-$INFERNIX_DIR/build-native/apps/infernix-serve}
 avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
 [ "$avail" -ge 30 ] || { echo "only ${avail} GiB available; need ~30 (stop 8093 first: scripts/swap.sh to-decision)" >&2; exit 1; }
-systemd-run --user --unit=qwen4-decision-8096 --working-directory="$HOME/opt/infernix-qablate" \
+systemd-run --user --unit=qwen4-decision-8096 --working-directory="$INFERNIX_DIR" \
   -E INFERNIX_EXPERTS_ON_GPU=1 -E INFERNIX_DRAFT_EXPERT_PRUNE=0 -E INFERNIX_TMP_NGRAM_PARALLEL_GATHER=1 \
   /bin/sh -c 'exec "$0" --config "$1" >> "$2" 2>&1 < /dev/null' "$BIN" "$R/config/infernix-decision.toml" "$R/logs/infernix-decision.log"
 systemd-run --user --unit=qwen4-decision-shim-8094 \

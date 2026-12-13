@@ -1,16 +1,25 @@
 """Thin front for the Qwen4-35B-A3B-Decision Infernix server (stdlib only).
 
-Infernix already serves `POST /v1/decide` in the Jev/systemone wire shape that the orca-voice-nav
-plugin sends (`src/decide.ts`, protocol "jev"), so the plugin can talk to Infernix directly. This
-shim adds what the adapter's model card asks for on top:
+Infernix serves `POST /v1/decide` in the Jev/systemone wire shape that the orca-voice-nav plugin
+sends (`src/decide.ts`, protocol "jev"). This shim adds what the adapter's model card asks for:
 
-  * the adapter's calibration temperature (decision.json: choice 1.15, noul 1.0, score 1.0),
-    applied to Infernix's label probabilities (p_i ** (1/T), renormalised); the raw ones are kept
-    under `raw_probabilities`;
-  * `?prompt=hf` (or base URL `/hf/v1`): answer a choice question with the exact prompt the adapter was trained on
-    (transformers' DECISION_PROMPT, one user turn, thinking off) through Infernix's chat endpoint,
-    reading the one generated label token. Infernix does not return log probabilities, so this
-    mode gives the argmax only (no probabilities). Up to 52 options (A-Z, a-z), as trained.
+  * Every question is asked with the exact prompt the adapter was trained on: the shim sets
+    `"prompt": "hf"`, which makes Infernix (patched build ~/opt/infernix-decide-hf, branch
+    decide-hf-prompt) render transformers' DECISION_PROMPT as one user turn with thinking off and
+    read the probabilities at the trained label tokens: A-Z then a-z for a choice, A-Z for a score,
+    Yes/No for a noul. Infernix's own prompt labels options 27-52 with lowercase letters that the
+    adapter reads as their uppercase twins (DS-1: 1/26 correct in slots 27-52); this prompt is the
+    one it was trained on. Choice and probability keys are the client's keys as sent.
+  * Probabilities get the adapter's calibration temperature (decision.json: noul 1.0, choice 1.15,
+    score 1.0), applied to the label probabilities (p_i ** (1/T), renormalised); the raw ones are
+    kept under `raw_probabilities`. `?calibrate=0` returns them raw.
+  * A question with more than MAX_OPTIONS (52) options, past the trained labels, is asked with
+    Infernix's own (ignis/Jev) prompt and labels (A-Z, a-z, 0-9, AA..., up to 256), as before
+    the hf prompt existed: the adapter never saw labels past z, so treat those answers with care.
+    Each answer says which prompt it was asked with (`prompt`: "hf" or "infernix").
+  * `?prompt=infernix` asks every question with Infernix's own prompt, for comparison.
+  * `GET /v1/models` adds `max_options` (52, the trained labels) to each model and a `decide` note.
+  * Base URL `/hf/v1` is an alias of the default, kept for older clients.
 
 Every other path is passed through to Infernix unchanged (OpenAI / Anthropic endpoints).
 
@@ -30,7 +39,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TEMPERATURE = {"noul": 1.0, "choice": 1.15, "score": 1.0}
-HF_LABELS = list(string.ascii_uppercase) + list(string.ascii_lowercase)
+HF_LABELS = list(string.ascii_uppercase) + list(string.ascii_lowercase)  # the adapter's trained labels
+MAX_OPTIONS = len(HF_LABELS)  # 52: the most options one choice question may have
 UPSTREAM = ""
 MODEL_ID = ""
 HOP = {"connection", "keep-alive", "transfer-encoding", "content-length", "host", "proxy-connection", "upgrade"}
@@ -60,25 +70,6 @@ def recalibrate(answer: dict, temperature: float) -> dict:
     return out
 
 
-def hf_prompt(state, q: dict) -> tuple[str, list[str]]:
-    """transformers DECISION_PROMPT for a choice question (decision_template.py in the adapter's repo)."""
-    text = lambda x: "" if x is None else x if isinstance(x, str) else json.dumps(x, ensure_ascii=False)
-    criteria = q.get("criteria") or q.get("options") or {}
-    if isinstance(criteria, list):
-        criteria = {str(c): None for c in criteria}
-    opts = list(criteria)
-    if len(opts) > len(HF_LABELS):
-        raise ValueError(f"hf prompt mode supports at most {len(HF_LABELS)} options, got {len(opts)}")
-    labels = HF_LABELS[: len(opts)]
-    lines = [text(q.get("instructions") or q.get("question"))] if (q.get("instructions") or q.get("question")) else []
-    for opt, label in zip(opts, labels):
-        desc = text(criteria[opt])
-        lines.append(f"{label}. {opt}: {desc}" if desc else f"{label}. {opt}")
-    kind = "letter" if labels == list(string.ascii_uppercase[: len(labels)]) else "label"
-    closing = f"Answer with the {kind} of the option that fits best ({labels[0]} to {labels[-1]}) only."
-    return text(state) + "\n\n" + "\n".join(lines) + "\n" + closing, opts
-
-
 def post(path: str, body: dict, timeout: float = 120) -> tuple[int, dict]:
     req = urllib.request.Request(UPSTREAM + path, data=json.dumps(body).encode(), headers={"content-type": "application/json"})
     try:
@@ -92,32 +83,43 @@ def post(path: str, body: dict, timeout: float = 120) -> tuple[int, dict]:
             return e.code, {"error": {"message": raw.decode(errors="replace")}}
 
 
-def decide_hf(body: dict) -> tuple[int, dict]:
-    answers = {}
-    usage = {"input_tokens": 0}
-    for qid, q in body.get("questions", {}).items():
-        if q.get("type") != "choice":
-            answers[qid] = {"type": "error", "code": "unsupported", "message": "prompt=hf serves choice questions only"}
+def ask(body: dict, questions: dict, prompt: str, calibrate: bool) -> tuple[int, dict]:
+    status, res = post("/v1/decide", {**body, "questions": questions, "prompt": prompt})
+    if status == 200:
+        for k, a in res.get("answers", {}).items():
+            if calibrate:
+                a = recalibrate(a, TEMPERATURE.get(a.get("type"), 1.0))
+            res["answers"][k] = {**a, "prompt": prompt}
+    return status, res
+
+
+def decide_request(body: dict, prompt: str, calibrate: bool) -> tuple[int, dict]:
+    """Questions the trained labels can name go with the hf prompt, the rest with Infernix's own."""
+    questions = body.get("questions") or {}
+    body = {k: v for k, v in body.items() if k not in ("model", "prompt", "questions")}  # one model; the plugin's name is a label
+    wide = lambda q: isinstance(q, dict) and len(q.get("criteria") or q.get("options") or {}) > MAX_OPTIONS
+    groups = {"hf": {}, "infernix": {}}
+    for k, q in questions.items():
+        if prompt != "infernix" and wide(q):
+            n = len(q.get("criteria") or q.get("options") or {})
+            print(f"{time.strftime('%H:%M:%S')} WARNING question {k!r} has {n} options (> {MAX_OPTIONS}): "
+                  "asked with Infernix's own prompt and untrained labels", flush=True)
+        groups["infernix" if prompt == "infernix" or wide(q) else "hf"][k] = q
+    out: dict = {"model": MODEL_ID}
+    answers: dict = {}
+    usage: dict = {}
+    for name, group in groups.items():
+        if not group:
             continue
-        try:
-            prompt, opts = hf_prompt(body.get("state"), q)
-        except ValueError as e:
-            answers[qid] = {"type": "error", "code": "too_many_options", "message": str(e)}
-            continue
-        status, res = post("/v1/chat/completions", {
-            "model": MODEL_ID, "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 1, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False},
-        })
+        status, res = ask(body, group, name, calibrate)
         if status != 200:
-            answers[qid] = {"type": "error", "code": f"upstream_{status}", "message": json.dumps(res)[:300]}
-            continue
-        token = (res["choices"][0]["message"].get("content") or "").strip()
-        usage["input_tokens"] += res.get("usage", {}).get("prompt_tokens", 0)
-        if token in HF_LABELS[: len(opts)]:
-            answers[qid] = {"type": "choice", "choice": opts[HF_LABELS.index(token)], "label": token}
-        else:
-            answers[qid] = {"type": "error", "code": "off_label", "message": f"model wrote {token!r}"}
-    return 200, {"model": MODEL_ID, "prompt": "hf", "answers": answers, "usage": usage}
+            return status, res
+        answers.update(res.get("answers", {}))
+        for k, v in (res.get("usage") or {}).items():
+            usage[k] = usage.get(k, 0) + v
+    out["answers"] = {k: answers[k] for k in questions if k in answers}
+    out["usage"] = usage
+    return 200, out
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -150,19 +152,33 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(self.body() or b"{}")
             except ValueError:
                 return self.send_json(400, {"error": {"message": "body is not JSON"}})
+            if not isinstance(body, dict):
+                return self.send_json(400, {"error": {"message": "body must be a JSON object"}})
             params = urllib.parse.parse_qs(url.query)
-            if hf or params.get("prompt", [""])[0] == "hf":
-                status, res = decide_hf(body)
-            else:
-                body.pop("model", None)  # Infernix serves one model; the plugin's name is a label
-                status, res = post("/v1/decide", body)
-                if status == 200 and params.get("calibrate", ["1"])[0] != "0":
-                    res["answers"] = {k: recalibrate(a, TEMPERATURE.get(a.get("type"), 1.0)) for k, a in res.get("answers", {}).items()}
-            res["shim_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+            prompt = "infernix" if params.get("prompt", [""])[0] == "infernix" else "hf"
+            status, res = decide_request(body, prompt, params.get("calibrate", ["1"])[0] != "0")
+            if isinstance(res, dict):
+                res["shim_ms"] = round((time.perf_counter() - t0) * 1000, 1)
             return self.send_json(status, res)
         return self.proxy()
 
     def do_GET(self):
+        if urllib.parse.urlsplit(self.path).path.rstrip("/") == "/v1/models":
+            try:
+                with urllib.request.urlopen(UPSTREAM + "/v1/models", timeout=60) as r:
+                    models = json.loads(r.read())
+            except (OSError, ValueError):
+                return self.proxy()
+            for m in models.get("data", []):
+                m["max_options"] = MAX_OPTIONS
+            models["decide"] = {
+                "max_options": MAX_OPTIONS,
+                "labels": "A-Z, then a-z: the adapter's trained labels and prompt (Infernix /v1/decide prompt=hf)",
+                "wider": "more options (up to 256) are asked with Infernix's own prompt and labels; answer.prompt says which",
+                "option_keys": "as sent: choice and probabilities use the client's keys",
+                "calibration": TEMPERATURE,
+            }
+            return self.send_json(200, models)
         return self.proxy()
 
     def do_DELETE(self):

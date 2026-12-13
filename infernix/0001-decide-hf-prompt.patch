@@ -1,0 +1,571 @@
+From 8833e5fefc8b44401ea3e364a0bd0db641177d76 Mon Sep 17 00:00:00 2001
+From: jc2301 <jrlcolbourne@gmail.com>
+Date: Sun, 13 Dec 2026 12:31:14 +0000
+Subject: [PATCH] feat(serve): /v1/decide "prompt": "hf" asks with
+ transformers' DECISION_PROMPT
+
+A decision adapter trained with transformers' DecisionPipeline reads its answer from one
+user turn (state, instructions, "A. key: desc" lines, a closing instruction) with thinking
+off, at the labels DecisionConfig defaults to: A-Z then a-z for a choice, A-Z for a score,
+Yes/No for a noul. Infernix's own prompt and alphabet differ, and such an adapter reads a
+lowercase label as its uppercase twin (Qwen4-35B-A3B-Decision: 1/26 correct in slots 27-52).
+
+The request field "prompt": "hf" renders that prompt byte for byte (a non-string state as
+Python's json.dumps) and reads the probabilities at the trained label tokens, at the
+assistant's first position as before. It serves noul, choice (up to 52 options) and score
+(up to 26 levels) over a string or JSON state; generated types and content-part states are
+refused with prompt_unsupported. The default prompt is unchanged, and so is its response.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/serving.md              |  14 +++
+ src/serve/decide.cpp         | 159 +++++++++++++++++++++++++++++++++--
+ src/serve/decide.h           |  39 ++++++++-
+ src/serve/decide_http.cpp    |  14 ++-
+ src/serve/http_server.cpp    |   2 +
+ src/serve/http_server.h      |   2 +
+ tests/test_decide_schema.cpp |  96 +++++++++++++++++++++
+ 7 files changed, 315 insertions(+), 11 deletions(-)
+
+diff --git a/docs/serving.md b/docs/serving.md
+index e2bfe156..494b8684 100644
+--- a/docs/serving.md
++++ b/docs/serving.md
+@@ -1187,6 +1187,20 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
+     `method: "chain"`. A state without exactly one image is refused (`spatial_needs_one_image`).
+   Their prompts are ignis's texts (`point` at three digits is the one its pointing measurements
+   used); `answer_mass` is the lowest share of the distribution any chosen step's tokens held.
++- **`prompt`** (optional, top level) chooses the prompt: `"infernix"` (the default, everything
++  described here) or `"hf"`, transformers' `DECISION_PROMPT` byte for byte, for decision adapters
++  trained with transformers' `DecisionPipeline` (`decision.json` beside the weights). Each question is
++  then one user turn with thinking off: the state (a string as written, other JSON as Python's
++  `json.dumps`), a blank line, the instructions, one line per option (`A. name: description`, or
++  `A. name` for a `null` description; a score's `A. level`; a noul's `Yes: description`, only for a
++  stated description) and `Answer with the letter of the option that fits best (A to C) only.`
++  (`label` instead of `letter` past 26 options; `level` for a score; `Answer Yes or No only.` for a
++  noul). Labels are `DecisionConfig`'s defaults: `A`-`Z` then `a`-`z` for a choice (at most 52
++  options), `A`-`Z` for a score (at most 26 levels), `Yes`/`No` for a noul; the answers and
++  `answer_mass` are read at those tokens exactly as above, uncalibrated (apply `decision.json`'s
++  temperatures yourself), and the response carries `"prompt": "hf"`. It serves `noul`, `choice` and
++  `score` over a string or JSON state; generated types and content-part states are refused
++  (`prompt_unsupported`), as is a model whose tokenizer cannot spell those labels as single tokens.
+ - **Option order is part of the prompt**: each option is shown under the label at its position, so
+   reordering options asks a different question.
+ - **`answer_mass`** is the declared labels' share of the whole next-token distribution. Near 1 the
+diff --git a/src/serve/decide.cpp b/src/serve/decide.cpp
+index 217d19ab..b9089347 100644
+--- a/src/serve/decide.cpp
++++ b/src/serve/decide.cpp
+@@ -85,6 +85,7 @@ std::vector<DecideOption> noul_options(const std::string& id, const Json* criter
+     for (const auto& [name, fallback] : {std::pair<const char*, const char*>{"true", "Yes"},
+                                          std::pair<const char*, const char*>{"false", "No"}}) {
+         std::string description = fallback;
++        bool described          = false;
+         if (criteria != nullptr && criteria->contains(name) && !criteria->at(name).is_null()) {
+             const Json& stated = criteria->at(name);
+             if (!stated.is_string() || blank(stated.get_ref<const std::string&>())) {
+@@ -92,8 +93,10 @@ std::vector<DecideOption> noul_options(const std::string& id, const Json* criter
+                        "malformed_criteria");
+             }
+             description = stated.get<std::string>();
++            described   = true;
+         }
+-        options.push_back(DecideOption{.name = name, .description = std::move(description)});
++        options.push_back(DecideOption{
++            .name = name, .description = std::move(description), .described = described});
+     }
+     return options;
+ }
+@@ -112,7 +115,7 @@ std::vector<DecideOption> choice_options(const std::string& id, const Json* crit
+         if (blank(name)) { refuse(id, "an option has a blank name", "unclean_option"); }
+         if (description.is_null()) {
+             // Jev's rule: an option that needs no detail is its own description.
+-            options.push_back(DecideOption{.name = name, .description = name});
++            options.push_back(DecideOption{.name = name, .description = name, .described = false});
+         } else if (description.is_string() &&
+                    !blank(description.get_ref<const std::string&>())) {
+             options.push_back(
+@@ -147,7 +150,7 @@ std::vector<DecideOption> score_options(const std::string& id, const Json* crite
+ }
+ 
+ DecideQuestion parse_question(const std::string& id, const Json& item,
+-                              std::size_t alphabet_size) {
++                              std::size_t alphabet_size, DecidePrompt prompt) {
+     if (!item.is_object()) { refuse(id, "a question must be an object", "malformed_question"); }
+     static const std::set<std::string, std::less<>> known = {"type",     "instructions",
+                                                              "question", "criteria",
+@@ -196,6 +199,10 @@ DecideQuestion parse_question(const std::string& id, const Json& item,
+     question.instructions = *instructions;
+     const Json* criteria  = field(item, "criteria", "options");
+     const Json* digits    = field(item, "digits", nullptr);
++    if (prompt == DecidePrompt::Trained && decide_generates(question.kind)) {
++        refuse(id, "the hf prompt asks noul, choice and score questions only",
++               "prompt_unsupported");
++    }
+     if (decide_generates(question.kind)) {
+         // A field a caller wrote is never ignored: a generated answer has no options.
+         if (criteria != nullptr) {
+@@ -233,7 +240,10 @@ DecideQuestion parse_question(const std::string& id, const Json& item,
+     default:
+         break;
+     }
+-    const std::size_t ceiling = std::min(kDecideMaximumOptions, alphabet_size);
++    const std::size_t ceiling =
++        prompt == DecidePrompt::Infernix ? std::min(kDecideMaximumOptions, alphabet_size)
++        : question.kind == DecideKind::Score ? kDecideTrainedScoreLabels
++                                             : kDecideTrainedChoiceLabels;
+     if (question.options.size() > ceiling) {
+         refuse(id,
+                "declares " + std::to_string(question.options.size()) + " options; " +
+@@ -311,8 +321,120 @@ std::vector<double> restricted_probabilities(std::span<const float> logprobs) {
+     return probabilities;
+ }
+ 
++// Python's json.dumps(value, ensure_ascii=False) with its default ", " and ": " separators: how
++// the trained prompt writes a state or instructions that are not a string.
++void python_json(const Json& value, std::string& out) {
++    if (value.is_object()) {
++        out += '{';
++        bool first = true;
++        for (const auto& [key, item] : value.items()) {
++            if (!first) { out += ", "; }
++            first = false;
++            out += compact(Json(key));
++            out += ": ";
++            python_json(item, out);
++        }
++        out += '}';
++    } else if (value.is_array()) {
++        out += '[';
++        for (std::size_t i = 0; i < value.size(); ++i) {
++            if (i != 0) { out += ", "; }
++            python_json(value.at(i), out);
++        }
++        out += ']';
++    } else {
++        // Scalars: nlohmann escapes strings as Python does without ensure_ascii (\" \\ \b \f \n \r
++        // \t, other controls as \u00xx) and writes integers and true/false/null alike.
++        out += compact(value);
++    }
++}
++
++// The trained prompt's _text(): a string as written, null as nothing, anything else as JSON.
++std::string trained_text(const Json& value) {
++    if (value.is_null()) { return {}; }
++    if (value.is_string()) { return value.get<std::string>(); }
++    std::string out;
++    python_json(value, out);
++    return out;
++}
++
++// transformers' DECISION_PROMPT (decision/template_utils.py), byte for byte:
++//   {state}\n\n{instructions}\n{option lines}\n{closing}
++// A noul's line is "Yes: description", only for a stated description; a choice's is
++// "A. key: description" or "A. key"; a score's is "A. level".
++std::string trained_prompt(const DecideRequest& request, const DecideQuestion& question,
++                           std::span<const DecideLabel> labels) {
++    std::vector<std::string> lines;
++    if (std::string instructions = trained_text(question.instructions); !instructions.empty()) {
++        lines.push_back(std::move(instructions));
++    }
++    for (std::size_t i = 0; i < question.options.size(); ++i) {
++        const DecideOption& option = question.options[i];
++        const std::string& label   = labels[i].text;
++        switch (question.kind) {
++        case DecideKind::Noul:
++            if (option.described) { lines.push_back(label + ": " + option.description); }
++            break;
++        case DecideKind::Choice:
++            lines.push_back(label + ". " + option.name +
++                            (option.described ? ": " + option.description : std::string()));
++            break;
++        default:
++            lines.push_back(label + ". " + option.description);
++            break;
++        }
++    }
++    std::string prompt = trained_text(request.state) + "\n\n";
++    for (std::size_t i = 0; i < lines.size(); ++i) {
++        if (i != 0) { prompt += '\n'; }
++        prompt += lines[i];
++    }
++    prompt += '\n';
++    if (question.kind == DecideKind::Noul) {
++        return prompt + "Answer " + labels[0].text + " or " + labels[1].text + " only.";
++    }
++    // "letter" while the labels are A, B, C, ...; "label" once they run into a-z.
++    const bool letters = question.options.size() <= 26;
++    return prompt + "Answer with the " + (letters ? "letter" : "label") + " of the " +
++           (question.kind == DecideKind::Choice ? "option" : "level") + " that fits best (" +
++           labels[0].text + " to " + labels[question.options.size() - 1].text + ") only.";
++}
++
+ } // namespace
+ 
++std::span<const DecideLabel> DecideTrainedLabels::for_kind(DecideKind kind) const {
++    switch (kind) {
++    case DecideKind::Noul:
++        return noul;
++    case DecideKind::Score:
++        return std::span<const DecideLabel>(letters).first(kDecideTrainedScoreLabels);
++    default:
++        return letters;
++    }
++}
++
++std::optional<DecideTrainedLabels> build_trained_decide_labels(
++    const std::function<std::vector<infernix::TokenId>(std::string_view)>& encode) {
++    DecideTrainedLabels labels;
++    std::set<infernix::TokenId> seen;
++    const auto admit = [&](std::string text, std::vector<DecideLabel>& into) {
++        const std::vector<infernix::TokenId> ids = encode(text);
++        if (ids.size() != 1 || !seen.insert(ids.front()).second) { return false; }
++        into.push_back(DecideLabel{.text = std::move(text), .token = ids.front()});
++        return true;
++    };
++    for (char c = 'A'; c <= 'Z'; ++c) {
++        if (!admit(std::string(1, c), labels.letters)) { return std::nullopt; }
++    }
++    for (char c = 'a'; c <= 'z'; ++c) {
++        if (!admit(std::string(1, c), labels.letters)) { return std::nullopt; }
++    }
++    // Yes/No may share ids with no letter; they are read at a different question.
++    seen.clear();
++    if (!admit("Yes", labels.noul) || !admit("No", labels.noul)) { return std::nullopt; }
++    return labels;
++}
++
+ std::vector<DecideLabel>
+ build_decide_alphabet(const std::function<std::vector<infernix::TokenId>(std::string_view)>& encode) {
+     std::vector<std::string> candidates;
+@@ -340,11 +462,26 @@ DecideRequest parse_decide_request(const RequestJson& body, std::size_t alphabet
+         if (!body.at("model").is_string()) { bad_request("model must be a string", "model"); }
+         request.model = body.at("model").get<std::string>();
+     }
++    if (body.contains("prompt") && !body.at("prompt").is_null()) {
++        const Json& prompt = body.at("prompt");
++        if (!prompt.is_string() ||
++            (prompt.get_ref<const std::string&>() != "hf" &&
++             prompt.get_ref<const std::string&>() != "infernix")) {
++            bad_request("prompt must be \"infernix\" (the default) or \"hf\"", "prompt",
++                        "malformed_prompt");
++        }
++        if (prompt.get_ref<const std::string&>() == "hf") { request.prompt = DecidePrompt::Trained; }
++    }
+     if (!body.contains("state") || body.at("state").is_null()) {
+         bad_request("missing required field: state", "state");
+     }
+     const Json& state = body.at("state");
+     if (content_parts_shaped(state)) {
++        if (request.prompt == DecidePrompt::Trained) {
++            // The trained prompt has no place for images; its state is text.
++            bad_request("the hf prompt takes a string or JSON state, not content parts", "state",
++                        "prompt_unsupported");
++        }
+         ChatTurn turn;
+         turn.role = ChatRole::User;
+         parse_openai_message_content(state, turn, 0);
+@@ -358,7 +495,7 @@ DecideRequest parse_decide_request(const RequestJson& body, std::size_t alphabet
+                     "questions", "no_questions");
+     }
+     for (const auto& [id, item] : body.at("questions").items()) {
+-        request.questions.push_back(parse_question(id, item, alphabet_size));
++        request.questions.push_back(parse_question(id, item, alphabet_size, request.prompt));
+     }
+     const auto images = static_cast<std::size_t>(
+         std::count_if(request.parts.begin(), request.parts.end(),
+@@ -381,6 +518,15 @@ std::vector<ChatTurn> decide_messages(const DecideRequest& request,
+     if (labels.size() < question.options.size()) {
+         throw std::logic_error("decide question has more options than labels");
+     }
++    const auto text_part = [](std::string text) {
++        return ContentPart{.kind = ContentKind::Text, .text = std::move(text), .type_raw = "text"};
++    };
++    if (request.prompt == DecidePrompt::Trained) {
++        std::vector<ChatTurn> messages(1);
++        messages[0].role = ChatRole::User;
++        messages[0].content.push_back(text_part(trained_prompt(request, question, labels)));
++        return messages;
++    }
+     std::string ask;
+     if (decide_generates(question.kind)) {
+         // A generated answer's shape lives in the system text; the user turn is the instruction.
+@@ -398,9 +544,6 @@ std::vector<ChatTurn> decide_messages(const DecideRequest& request,
+               ",\"options\":" + compact(options) + "}";
+     }
+     const std::string instruction = system_text(question);
+-    const auto text_part = [](std::string text) {
+-        return ContentPart{.kind = ContentKind::Text, .text = std::move(text), .type_raw = "text"};
+-    };
+     std::vector<ChatTurn> messages(2);
+     messages[0].role = ChatRole::System;
+     messages[1].role = ChatRole::User;
+diff --git a/src/serve/decide.h b/src/serve/decide.h
+index 6fce182b..7987730b 100644
+--- a/src/serve/decide.h
++++ b/src/serve/decide.h
+@@ -17,6 +17,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <functional>
++#include <optional>
+ #include <span>
+ #include <string>
+ #include <string_view>
+@@ -80,8 +81,41 @@ struct DecideOption {
+     // What the answer names it by: true/false, the caller's key, or the level index.
+     std::string name;
+     std::string description;
++    // False when the caller gave no description and `description` is the default (a choice's
++    // own name, a noul's Yes/No). The trained prompt writes such an option without one.
++    bool described = true;
+ };
+ 
++// The prompt a request's questions are asked with.
++enum class DecidePrompt : std::uint8_t {
++    // SemIf's direct prompt (ignis/Jev), labelled from the loaded alphabet: the default.
++    Infernix,
++    // `"prompt": "hf"`: transformers' DECISION_PROMPT (transformers.decision.template_utils),
++    // byte for byte, as one user turn with thinking off, labelled with DecisionConfig's default
++    // labels: Yes/No for a noul, A-Z then a-z for a choice, A-Z for a score. The prompt a
++    // decision adapter trained with transformers' DecisionPipeline was trained on.
++    Trained,
++};
++
++// The trained prompt's label sets (DecisionConfig's defaults).
++inline constexpr std::size_t kDecideTrainedChoiceLabels = 52;
++inline constexpr std::size_t kDecideTrainedScoreLabels  = 26;
++
++struct DecideTrainedLabels {
++    // A-Z then a-z.
++    std::vector<DecideLabel> letters;
++    // Yes then No.
++    std::vector<DecideLabel> noul;
++
++    // The labels a question of this kind is read at, in option order.
++    [[nodiscard]] std::span<const DecideLabel> for_kind(DecideKind kind) const;
++};
++
++// The trained labels from the loaded tokenizer, or nullopt when one of them is not a single token
++// distinct from the others (the prompt is then not served on this model).
++[[nodiscard]] std::optional<DecideTrainedLabels> build_trained_decide_labels(
++    const std::function<std::vector<infernix::TokenId>(std::string_view)>& encode);
++
+ struct DecideQuestion {
+     std::string id;
+     DecideKind kind = DecideKind::Choice;
+@@ -94,6 +128,7 @@ struct DecideQuestion {
+ 
+ struct DecideRequest {
+     std::string model;
++    DecidePrompt prompt = DecidePrompt::Infernix;
+     // JSON evidence (string, object or array), used when `parts` is empty.
+     RequestJson state;
+     // OpenAI content parts: evidence that may include images.
+@@ -109,7 +144,9 @@ struct DecideRequest {
+ [[nodiscard]] DecideRequest parse_decide_request(const RequestJson& body,
+                                                  std::size_t alphabet_size);
+ 
+-// The chat turns one question is asked as. JSON evidence rides in the system message after the
++// The chat turns one question is asked as. Under the trained prompt this is one user turn (state,
++// instructions, one line per option, closing instruction) and `labels` are the trained ones for
++// the question's kind. Under the default prompt, JSON evidence rides in the system message after the
+ // instruction, so every question over one state shares it as a prompt prefix; content parts stay
+ // in the user turn, ahead of the question.
+ [[nodiscard]] std::vector<ChatTurn> decide_messages(const DecideRequest& request,
+diff --git a/src/serve/decide_http.cpp b/src/serve/decide_http.cpp
+index f3dae386..182c27b2 100644
+--- a/src/serve/decide_http.cpp
++++ b/src/serve/decide_http.cpp
+@@ -4,6 +4,7 @@
+ #include "serve/http_transport.h"
+ #include "serve/openai_common.h"
+ #include "serve/request_events.h"
++#include "serve/request_validation.h"
+ 
+ #include <algorithm>
+ #include <cstddef>
+@@ -68,6 +69,11 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
+     std::vector<std::optional<DecideSchedule>> schedules;
+     try {
+         request = parse_decide_request(parse_json_body(req), decide_labels_.size());
++        if (request.prompt == DecidePrompt::Trained && !decide_trained_labels_) {
++            bad_request("the hf prompt's labels (A-Z, a-z, Yes, No) are not single tokens in this "
++                        "model's tokenizer",
++                        "prompt", "prompt_unsupported");
++        }
+         if (!request.model.empty()) {
+             request.model = resolve_openai_model(request.model, public_model_id_, options_.any_model_name);
+         }
+@@ -99,8 +105,11 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
+     const auto disconnected = [&req] { return client_disconnected(req); };
+     std::vector<QuestionRun> runs(request.questions.size());
+     for (std::size_t q = 0; q < runs.size(); ++q) {
+-        runs[q].generation =
+-            question_request(request, request.questions[q], decide_labels_, schedules[q]);
++        const std::span<const DecideLabel> labels =
++            request.prompt == DecidePrompt::Trained
++                ? decide_trained_labels_->for_kind(request.questions[q].kind)
++                : std::span<const DecideLabel>(decide_labels_);
++        runs[q].generation = question_request(request, request.questions[q], labels, schedules[q]);
+     }
+ 
+     const auto prepare = [&](QuestionRun& run) {
+@@ -217,6 +226,7 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
+     }
+     RequestJson body;
+     body["model"]                            = public_model_id_;
++    if (request.prompt == DecidePrompt::Trained) { body["prompt"] = "hf"; }
+     body["answers"]                          = std::move(answers);
+     body["usage"]["input_tokens"]            = input_tokens;
+     body["usage"]["output_tokens"]           = output_tokens;
+diff --git a/src/serve/http_server.cpp b/src/serve/http_server.cpp
+index 99c73505..78c01dba 100644
+--- a/src/serve/http_server.cpp
++++ b/src/serve/http_server.cpp
+@@ -658,6 +658,8 @@ void HttpServer::attach(GenerationBackend& service) {
+     });
+     decide_labels_                      = build_decide_alphabet(
+         [&service](std::string_view text) { return service.tokenize_text(text); });
++    decide_trained_labels_              = build_trained_decide_labels(
++        [&service](std::string_view text) { return service.tokenize_text(text); });
+     service_                            = &service;
+     metrics_.configure(public_model_id_, service.engine_options(), memory, baseline);
+     request_jsonl_.write_server_start(options_, service.engine_options(),
+diff --git a/src/serve/http_server.h b/src/serve/http_server.h
+index a085c7b2..aeb43faf 100644
+--- a/src/serve/http_server.h
++++ b/src/serve/http_server.h
+@@ -141,6 +141,8 @@ private:
+     ChatTemplateCaps chat_template_caps_;
+     // /v1/decide answer labels, computed from the loaded tokenizer when the service attaches.
+     std::vector<DecideLabel> decide_labels_;
++    // The hf prompt's labels; nullopt when this tokenizer cannot spell them as single tokens.
++    std::optional<DecideTrainedLabels> decide_trained_labels_;
+     OpenAIResponsesStore openai_responses_store_;
+     // --restore-tool-reasoning: the last 4,096 tool-calling Chat Completions responses' reasoning, at most
+     // 64 MiB of it.
+diff --git a/tests/test_decide_schema.cpp b/tests/test_decide_schema.cpp
+index db4f0d33..05471918 100644
+--- a/tests/test_decide_schema.cpp
++++ b/tests/test_decide_schema.cpp
+@@ -7,6 +7,7 @@
+ #include <functional>
+ #include <iostream>
+ #include <map>
++#include <optional>
+ #include <string>
+ #include <string_view>
+ #include <vector>
+@@ -427,6 +428,100 @@ void test_schedules_and_answers() {
+ 
+ } // namespace
+ 
++// The hf prompt is transformers' DECISION_PROMPT byte for byte: the expectations are the outputs
++// of the adapter repository's decision_template.py (its own self-test cases plus the a-z labels).
++void test_trained_prompt() {
++    const FixtureTokenizer tokenizer{};
++    const std::optional<DecideTrainedLabels> trained =
++        build_trained_decide_labels([&tokenizer](std::string_view text) {
++            // Yes and No are single tokens in a real vocabulary; the fixture splits words.
++            if (text == "Yes") { return std::vector<infernix::TokenId>{2000}; }
++            if (text == "No") { return std::vector<infernix::TokenId>{2001}; }
++            return tokenizer(text);
++        });
++    check(trained.has_value() && trained->letters.size() == 52 && trained->noul.size() == 2 &&
++              trained->letters[26].text == "a" && trained->letters[26].token == 'a' &&
++              trained->for_kind(DecideKind::Score).size() == 26 &&
++              trained->for_kind(DecideKind::Noul)[0].text == "Yes",
++          "trained labels are A-Z, a-z (score A-Z) and Yes/No");
++    check(!build_trained_decide_labels(
++               [](std::string_view text) { return std::vector<infernix::TokenId>(text.size(), 7); })
++               .has_value(),
++          "trained labels that are not distinct single tokens are refused");
++
++    const auto asked = [&](const Json& body) {
++        const DecideRequest request = parse_decide_request(body, 300);
++        check(request.prompt == DecidePrompt::Trained, "prompt hf selects the trained prompt");
++        const std::vector<ChatTurn> messages = decide_messages(
++            request, request.questions[0], trained->for_kind(request.questions[0].kind));
++        check(messages.size() == 1 && messages[0].role == infernix::ChatRole::User &&
++                  messages[0].content.size() == 1,
++              "the trained prompt is one user turn");
++        return messages[0].content[0].text;
++    };
++    Json choice;
++    choice["prompt"]                          = "hf";
++    choice["state"]                           = "Charged twice.";
++    choice["questions"]["dept"]["type"]       = "choice";
++    choice["questions"]["dept"]["instructions"] = "Which team should handle this?";
++    choice["questions"]["dept"]["criteria"]["billing"] = "Refunds and invoices";
++    choice["questions"]["dept"]["criteria"]["tech"]    = "Bugs";
++    choice["questions"]["dept"]["criteria"]["other"]   = nullptr;
++    check(asked(choice) == "Charged twice.\n\nWhich team should handle this?\n"
++                           "A. billing: Refunds and invoices\nB. tech: Bugs\nC. other\n"
++                           "Answer with the letter of the option that fits best (A to C) only.",
++          "trained choice prompt, an undescribed option written as its key alone");
++
++    Json noul;
++    noul["prompt"]                          = "hf";
++    noul["state"]                           = "Charged twice.";
++    noul["questions"]["refund"]["type"]     = "noul";
++    noul["questions"]["refund"]["instructions"] = "Is a refund requested?";
++    check(asked(noul) == "Charged twice.\n\nIs a refund requested?\nAnswer Yes or No only.",
++          "trained noul prompt without descriptions");
++    noul["questions"]["refund"]["criteria"]["true"] = "They ask for money back";
++    check(asked(noul) == "Charged twice.\n\nIs a refund requested?\n"
++                         "Yes: They ask for money back\nAnswer Yes or No only.",
++          "trained noul prompt writes only the stated description");
++
++    Json score;
++    score["prompt"]                           = "hf";
++    score["state"]["order"]                   = 149;
++    score["state"]["tags"]                    = Json::array({"gift", "é\n"});
++    score["questions"]["urgency"]["type"]     = "score";
++    score["questions"]["urgency"]["instructions"] = "How urgent?";
++    score["questions"]["urgency"]["criteria"] = Json::array({"Low", "Medium", "High"});
++    check(asked(score) == "{\"order\": 149, \"tags\": [\"gift\", \"é\\n\"]}\n\nHow urgent?\n"
++                          "A. Low\nB. Medium\nC. High\n"
++                          "Answer with the letter of the level that fits best (A to C) only.",
++          "trained score prompt; a JSON state is written as Python's json.dumps");
++
++    Json wide = choice_body(27);
++    wide["prompt"]  = "hf";
++    const std::string text = asked(wide);
++    check(text.find("\nZ. option25\na. option26\n") != std::string::npos &&
++              text.ends_with("Answer with the label of the option that fits best (A to a) only."),
++          "past 26 options the labels run into a-z and the closing says label");
++
++    check(api_code([] { Json b = choice_body(52); b["prompt"] = "hf"; return b; }()).empty(),
++          "the hf prompt names 52 choice options");
++    check(api_code([] { Json b = choice_body(53); b["prompt"] = "hf"; return b; }()) ==
++              "too_many_options",
++          "the hf prompt refuses a 53rd choice option");
++    Json levels = score;
++    levels["questions"]["urgency"]["criteria"] = Json::array();
++    for (int i = 0; i < 27; ++i) {
++        levels["questions"]["urgency"]["criteria"].push_back("level " + std::to_string(i));
++    }
++    check(api_code(levels) == "too_many_options", "the hf prompt refuses a 27th score level");
++    check(api_code([] { Json b = choice_body(2); b["prompt"] = "jev"; return b; }()) ==
++              "malformed_prompt",
++          "an unknown prompt is refused");
++    check(api_code([] { Json b = choice_body(2); b["prompt"] = "infernix"; return b; }()).empty() &&
++              parse_decide_request(choice_body(2), 300).prompt == DecidePrompt::Infernix,
++          "the default prompt is Infernix's");
++}
++
+ int main() {
+     test_generated_validation();
+     test_generated_prompts();
+@@ -436,6 +531,7 @@ int main() {
+     test_options_and_order();
+     test_messages();
+     test_answers();
++    test_trained_prompt();
+     if (failures != 0) {
+         std::cerr << failures << " decide schema check(s) failed\n";
+         return 1;
+-- 
+2.43.0
+
