@@ -7,7 +7,10 @@ R=$(cd "$(dirname "$0")/.." && pwd)
 # Infernix build: a0e95e01e + the decide-hf-prompt patch (/v1/decide "prompt": "hf"), built from
 # infernix-src/ (branch decide-hf-prompt). The shim sends "prompt": "hf", which the unpatched
 # ~/opt/infernix-qablate ignores, so roll the two back together (see README, Rollback).
-INFERNIX_DIR=${INFERNIX_DIR:-$HOME/opt/infernix-decide-hf}
+# Prefix caching: the build in ~/opt/infernix-src-decide-prefix adds "prompt": "hf-prefix" (menu
+# first, cached; infernix/0002-decide-hf-prefix.patch), which the shim sends by default. Roll back
+# with INFERNIX_DIR=~/opt/infernix-decide-hf and the shim's --hf-prompt hf (see README, Rollback).
+INFERNIX_DIR=${INFERNIX_DIR:-$HOME/opt/infernix-src-decide-prefix}
 BIN=${BIN:-$INFERNIX_DIR/build-native/apps/infernix-serve}
 avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
 [ "$avail" -ge 30 ] || { echo "only ${avail} GiB available; need ~30 (stop 8093 first: scripts/swap.sh to-decision)" >&2; exit 1; }

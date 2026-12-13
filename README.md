@@ -24,6 +24,22 @@ Each label is one token in the Qwen4 tokenizer, so a lowercase slot is not read 
 
 Answers carry `probabilities`, `confidence` and `answer_mass`. The shim applies the adapter's calibration temperature (`adapter/decision.json`: choice 1.15, noul and score 1.0) and keeps the uncalibrated values under `raw_probabilities` (`?calibrate=0` returns them raw). Each answer says which prompt it was asked with: `"prompt": "hf"`.
 
+### Prefix caching (`"prompt": "hf-prefix"`)
+
+The trained prompt starts with the state, which carries the user's words, so two voice-nav steps over the same menu share no prefix and each one prefilled its whole 2–3K-token prompt (`cache 0 (0.0%)` on every decide). On this hybrid model a cache hit also needs a recurrent-state snapshot at a boundary, which a single user turn never got. Since 2026-12-13 the shim sends `"prompt": "hf-prefix"` (`infernix/0002-decide-hf-prefix.patch`, built in `~/opt/infernix-src-decide-prefix`): the same texts and labels, reordered as `{instructions}\n{option lines}\n\n` + an explicit prefix-cache boundary + `{state}\n{closing}`. Each later utterance at a menu resumes from that menu's cached prefix and prefills only the state and closing line. `--hf-prompt hf` (shim flag) or `?prompt=hf` (per request) asks with the exact trained order.
+
+Eval nested, concurrency 1, two runs in a row (cold, then warm), TTFT from the Infernix log:
+
+| | hf (before) cold / warm | hf-prefix (after) cold / warm |
+|---|---|---|
+| correct | 32/35 / 32/35 | 32/35 / 32/35 (same three misses) |
+| step p50 | 289 / 290 ms | 74 / 65 ms |
+| TTFT p50 / p95, all decides | 285 / 430 ms, both runs | 70 / 430 ms, 61 / 429 ms |
+| prompt tokens from cache | 0 % / 0 % | 59.9 % / 61.7 % |
+| hf-prefix decides only (69) | | 65 hits, TTFT p50 62 ms, p95 169 ms |
+
+The p95 is the eval's 58-option menu, which falls back to Infernix's own prompt (state before options, so no reuse); menus of 52 or fewer options all go through `hf-prefix`.
+
 ### More than 52 options
 
 The trained labels stop at `z`. A question with more than 52 options is asked with Infernix's own prompt and labels (`A`–`Z`, `a`–`z`, `0`–`9`, `AA`…, up to 256), as before the patch, and its answer says `"prompt": "infernix"`. The shim logs a `WARNING` line for each such question. The adapter never trained on those labels and reads lowercase ones as uppercase, so keep menus at 52 options or fewer (the voice-nav map does). `?prompt=infernix` asks every question that way, for comparison.
@@ -69,9 +85,24 @@ Rebuilding the patched Infernix: fork `eugene-kamenev/Infernix-dgx-spark-gb10`, 
 cmake -S <src> -B ~/opt/infernix-decide-hf/build-native -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES=121a -DINFERNIX_BUILD_APPS=ON -DBUILD_TESTING=OFF -DINFERNIX_BUILD_BENCHMARKS=OFF
 make -C ~/opt/infernix-decide-hf/build-native -j6 infernix-serve
+# prefix caching: also `git am infernix/0002-decide-hf-prefix.patch` (branch decide-hf-prefix,
+# ~/opt/infernix-src-decide-prefix, built in its build-native/)
 ```
 
 ## Rollback
+
+Prefix caching only (back to the byte-exact trained prompt, `"prompt": "hf"`, no prefix reuse):
+
+```sh
+cd ~/Projects/qwen4-decision-serving
+scripts/stop.sh
+git revert -m 1 <merge commit of decide-hf-prefix>   # or: git checkout c1596f4 -- scripts/decide_shim.py scripts/start.sh README.md
+scripts/start.sh                                     # ~/opt/infernix-decide-hf, "prompt": "hf"
+```
+
+The new build also still serves `"hf"`, so a shim-only rollback works too: add `--hf-prompt hf` to the shim's command in `scripts/start.sh` and restart the shim unit.
+
+Everything (back to Infernix's own prompt):
 
 The shim and the Infernix build go back together: the unpatched build ignores `"prompt": "hf"` and would answer with its own prompt.
 
