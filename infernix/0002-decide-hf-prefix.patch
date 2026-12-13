@@ -1,0 +1,237 @@
+From d01b165051b513ac54a54e1d51f91277dc3b3ef5 Mon Sep 17 00:00:00 2001
+From: jc2301 <jrlcolbourne@gmail.com>
+Date: Sun, 13 Dec 2026 14:35:34 +0000
+Subject: [PATCH] feat(serve): /v1/decide "prompt": "hf-prefix", the trained
+ texts with the menu first and cached
+
+"prompt": "hf" renders the trained DECISION_PROMPT state first, so two questions over one menu
+share no prefix (the state carries the user's words) and every voice-nav step prefills its whole
+2-3K-token prompt. "hf-prefix" asks with the same texts and labels as
+{instructions}\n{option lines}\n\n | {state}\n{closing}, with an explicit prefix-cache boundary
+after the menu, so each later state asked about that menu resumes from its KV blocks and
+recurrent-state snapshot. "hf" is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/serving.md              |  6 ++++
+ src/serve/decide.cpp         | 53 ++++++++++++++++++++++++++----------
+ src/serve/decide.h           | 11 ++++++++
+ src/serve/decide_http.cpp    |  5 ++--
+ tests/test_decide_schema.cpp | 18 ++++++++++++
+ 5 files changed, 76 insertions(+), 17 deletions(-)
+
+diff --git a/docs/serving.md b/docs/serving.md
+index 494b8684..516198c7 100644
+--- a/docs/serving.md
++++ b/docs/serving.md
+@@ -1201,6 +1201,12 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
+   temperatures yourself), and the response carries `"prompt": "hf"`. It serves `noul`, `choice` and
+   `score` over a string or JSON state; generated types and content-part states are refused
+   (`prompt_unsupported`), as is a model whose tokenizer cannot spell those labels as single tokens.
++  `"hf-prefix"` asks with the same texts and labels in another order, the question first: the
++  instructions and option lines, a blank line, an explicit prefix-cache boundary, then the state
++  and the closing line. Every state asked about the same menu then resumes from one cached prefix
++  (KV blocks and a recurrent-state snapshot), where `"hf"`, state first, shares nothing between two
++  states. It is not the trained prompt byte for byte, so measure the adapter on it; the response
++  carries `"prompt": "hf-prefix"`.
+ - **Option order is part of the prompt**: each option is shown under the label at its position, so
+   reordering options asks a different question.
+ - **`answer_mass`** is the declared labels' share of the whole next-token distribution. Near 1 the
+diff --git a/src/serve/decide.cpp b/src/serve/decide.cpp
+index b9089347..2adf6a5a 100644
+--- a/src/serve/decide.cpp
++++ b/src/serve/decide.cpp
+@@ -199,7 +199,7 @@ DecideQuestion parse_question(const std::string& id, const Json& item,
+     question.instructions = *instructions;
+     const Json* criteria  = field(item, "criteria", "options");
+     const Json* digits    = field(item, "digits", nullptr);
+-    if (prompt == DecidePrompt::Trained && decide_generates(question.kind)) {
++    if (decide_trained(prompt) && decide_generates(question.kind)) {
+         refuse(id, "the hf prompt asks noul, choice and score questions only",
+                "prompt_unsupported");
+     }
+@@ -360,10 +360,17 @@ std::string trained_text(const Json& value) {
+ 
+ // transformers' DECISION_PROMPT (decision/template_utils.py), byte for byte:
+ //   {state}\n\n{instructions}\n{option lines}\n{closing}
++// (decide_messages joins the parts; "hf-prefix" joins them in another order).
+ // A noul's line is "Yes: description", only for a stated description; a choice's is
+ // "A. key: description" or "A. key"; a score's is "A. level".
+-std::string trained_prompt(const DecideRequest& request, const DecideQuestion& question,
+-                           std::span<const DecideLabel> labels) {
++struct TrainedPrompt {
++    // The instructions and option lines: the same bytes for every state asked about one menu.
++    std::string question;
++    // The closing instruction.
++    std::string closing;
++};
++
++TrainedPrompt trained_prompt(const DecideQuestion& question, std::span<const DecideLabel> labels) {
+     std::vector<std::string> lines;
+     if (std::string instructions = trained_text(question.instructions); !instructions.empty()) {
+         lines.push_back(std::move(instructions));
+@@ -384,20 +391,22 @@ std::string trained_prompt(const DecideRequest& request, const DecideQuestion& q
+             break;
+         }
+     }
+-    std::string prompt = trained_text(request.state) + "\n\n";
++    TrainedPrompt prompt;
+     for (std::size_t i = 0; i < lines.size(); ++i) {
+-        if (i != 0) { prompt += '\n'; }
+-        prompt += lines[i];
++        if (i != 0) { prompt.question += '\n'; }
++        prompt.question += lines[i];
+     }
+-    prompt += '\n';
+     if (question.kind == DecideKind::Noul) {
+-        return prompt + "Answer " + labels[0].text + " or " + labels[1].text + " only.";
++        prompt.closing = "Answer " + labels[0].text + " or " + labels[1].text + " only.";
++        return prompt;
+     }
+     // "letter" while the labels are A, B, C, ...; "label" once they run into a-z.
+     const bool letters = question.options.size() <= 26;
+-    return prompt + "Answer with the " + (letters ? "letter" : "label") + " of the " +
+-           (question.kind == DecideKind::Choice ? "option" : "level") + " that fits best (" +
+-           labels[0].text + " to " + labels[question.options.size() - 1].text + ") only.";
++    prompt.closing = "Answer with the " + std::string(letters ? "letter" : "label") + " of the " +
++                     (question.kind == DecideKind::Choice ? "option" : "level") +
++                     " that fits best (" + labels[0].text + " to " +
++                     labels[question.options.size() - 1].text + ") only.";
++    return prompt;
+ }
+ 
+ } // namespace
+@@ -466,18 +475,22 @@ DecideRequest parse_decide_request(const RequestJson& body, std::size_t alphabet
+         const Json& prompt = body.at("prompt");
+         if (!prompt.is_string() ||
+             (prompt.get_ref<const std::string&>() != "hf" &&
++             prompt.get_ref<const std::string&>() != "hf-prefix" &&
+              prompt.get_ref<const std::string&>() != "infernix")) {
+-            bad_request("prompt must be \"infernix\" (the default) or \"hf\"", "prompt",
++            bad_request("prompt must be \"infernix\" (the default), \"hf\" or \"hf-prefix\"", "prompt",
+                         "malformed_prompt");
+         }
+         if (prompt.get_ref<const std::string&>() == "hf") { request.prompt = DecidePrompt::Trained; }
++        if (prompt.get_ref<const std::string&>() == "hf-prefix") {
++            request.prompt = DecidePrompt::TrainedPrefix;
++        }
+     }
+     if (!body.contains("state") || body.at("state").is_null()) {
+         bad_request("missing required field: state", "state");
+     }
+     const Json& state = body.at("state");
+     if (content_parts_shaped(state)) {
+-        if (request.prompt == DecidePrompt::Trained) {
++        if (decide_trained(request.prompt)) {
+             // The trained prompt has no place for images; its state is text.
+             bad_request("the hf prompt takes a string or JSON state, not content parts", "state",
+                         "prompt_unsupported");
+@@ -521,10 +534,20 @@ std::vector<ChatTurn> decide_messages(const DecideRequest& request,
+     const auto text_part = [](std::string text) {
+         return ContentPart{.kind = ContentKind::Text, .text = std::move(text), .type_raw = "text"};
+     };
+-    if (request.prompt == DecidePrompt::Trained) {
++    if (decide_trained(request.prompt)) {
++        const TrainedPrompt parts = trained_prompt(question, labels);
++        const std::string state   = trained_text(request.state);
+         std::vector<ChatTurn> messages(1);
+         messages[0].role = ChatRole::User;
+-        messages[0].content.push_back(text_part(trained_prompt(request, question, labels)));
++        if (request.prompt == DecidePrompt::Trained) {
++            messages[0].content.push_back(
++                text_part(state + "\n\n" + parts.question + "\n" + parts.closing));
++            return messages;
++        }
++        // The menu first, ending at an exact prefix-cache resume point, then the state.
++        messages[0].content.push_back(text_part(parts.question + "\n\n"));
++        messages[0].content.back().cache_boundary_after = CacheBoundary{};
++        messages[0].content.push_back(text_part(state + "\n" + parts.closing));
+         return messages;
+     }
+     std::string ask;
+diff --git a/src/serve/decide.h b/src/serve/decide.h
+index 7987730b..c238a46e 100644
+--- a/src/serve/decide.h
++++ b/src/serve/decide.h
+@@ -95,8 +95,19 @@ enum class DecidePrompt : std::uint8_t {
+     // labels: Yes/No for a noul, A-Z then a-z for a choice, A-Z for a score. The prompt a
+     // decision adapter trained with transformers' DecisionPipeline was trained on.
+     Trained,
++    // `"prompt": "hf-prefix"`: the trained prompt's texts and labels with the state moved after the
++    // option list, `{instructions}\n{option lines}\n\n` | `{state}\n{closing}`, and an explicit
++    // prefix-cache boundary between the two. A menu asked about many states is then one cached
++    // prefix (KV blocks plus a recurrent-state snapshot); the trained order, state first, shares
++    // nothing between two states. Not byte-identical to what the adapter was trained on: measure.
++    TrainedPrefix,
+ };
+ 
++// The trained prompt's labels and closing, in either order.
++[[nodiscard]] constexpr bool decide_trained(DecidePrompt prompt) noexcept {
++    return prompt != DecidePrompt::Infernix;
++}
++
+ // The trained prompt's label sets (DecisionConfig's defaults).
+ inline constexpr std::size_t kDecideTrainedChoiceLabels = 52;
+ inline constexpr std::size_t kDecideTrainedScoreLabels  = 26;
+diff --git a/src/serve/decide_http.cpp b/src/serve/decide_http.cpp
+index 182c27b2..86b5f6f5 100644
+--- a/src/serve/decide_http.cpp
++++ b/src/serve/decide_http.cpp
+@@ -69,7 +69,7 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
+     std::vector<std::optional<DecideSchedule>> schedules;
+     try {
+         request = parse_decide_request(parse_json_body(req), decide_labels_.size());
+-        if (request.prompt == DecidePrompt::Trained && !decide_trained_labels_) {
++        if (decide_trained(request.prompt) && !decide_trained_labels_) {
+             bad_request("the hf prompt's labels (A-Z, a-z, Yes, No) are not single tokens in this "
+                         "model's tokenizer",
+                         "prompt", "prompt_unsupported");
+@@ -106,7 +106,7 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
+     std::vector<QuestionRun> runs(request.questions.size());
+     for (std::size_t q = 0; q < runs.size(); ++q) {
+         const std::span<const DecideLabel> labels =
+-            request.prompt == DecidePrompt::Trained
++            decide_trained(request.prompt)
+                 ? decide_trained_labels_->for_kind(request.questions[q].kind)
+                 : std::span<const DecideLabel>(decide_labels_);
+         runs[q].generation = question_request(request, request.questions[q], labels, schedules[q]);
+@@ -227,6 +227,7 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
+     RequestJson body;
+     body["model"]                            = public_model_id_;
+     if (request.prompt == DecidePrompt::Trained) { body["prompt"] = "hf"; }
++    if (request.prompt == DecidePrompt::TrainedPrefix) { body["prompt"] = "hf-prefix"; }
+     body["answers"]                          = std::move(answers);
+     body["usage"]["input_tokens"]            = input_tokens;
+     body["usage"]["output_tokens"]           = output_tokens;
+diff --git a/tests/test_decide_schema.cpp b/tests/test_decide_schema.cpp
+index 05471918..00c865b1 100644
+--- a/tests/test_decide_schema.cpp
++++ b/tests/test_decide_schema.cpp
+@@ -514,6 +514,24 @@ void test_trained_prompt() {
+         levels["questions"]["urgency"]["criteria"].push_back("level " + std::to_string(i));
+     }
+     check(api_code(levels) == "too_many_options", "the hf prompt refuses a 27th score level");
++    {
++        Json reordered       = choice;
++        reordered["prompt"]  = "hf-prefix";
++        const DecideRequest request = parse_decide_request(reordered, 300);
++        const std::vector<ChatTurn> messages = decide_messages(
++            request, request.questions[0], trained->for_kind(request.questions[0].kind));
++        check(request.prompt == DecidePrompt::TrainedPrefix && messages.size() == 1 &&
++                  messages[0].content.size() == 2 &&
++                  messages[0].content[0].cache_boundary_after.has_value() &&
++                  !messages[0].content[1].cache_boundary_after.has_value() &&
++                  messages[0].content[0].text ==
++                      "Which team should handle this?\n"
++                      "A. billing: Refunds and invoices\nB. tech: Bugs\nC. other\n\n" &&
++                  messages[0].content[1].text ==
++                      "Charged twice.\n"
++                      "Answer with the letter of the option that fits best (A to C) only.",
++              "hf-prefix: the menu first up to a cache boundary, then the state and closing");
++    }
+     check(api_code([] { Json b = choice_body(2); b["prompt"] = "jev"; return b; }()) ==
+               "malformed_prompt",
+           "an unknown prompt is refused");
+-- 
+2.43.0
+

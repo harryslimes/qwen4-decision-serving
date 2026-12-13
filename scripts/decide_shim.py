@@ -3,10 +3,9 @@
 Infernix serves `POST /v1/decide` in the Jev/systemone wire shape that the orca-voice-nav plugin
 sends (`src/decide.ts`, protocol "jev"). This shim adds what the adapter's model card asks for:
 
-  * Every question is asked with the exact prompt the adapter was trained on: the shim sets
-    `"prompt": "hf"`, which makes Infernix (patched build ~/opt/infernix-decide-hf, branch
-    decide-hf-prompt) render transformers' DECISION_PROMPT as one user turn with thinking off and
-    read the probabilities at the trained label tokens: A-Z then a-z for a choice, A-Z for a score,
+  * Every question is asked with the adapter's trained prompt texts: with `"prompt": "hf"`
+    (`--hf-prompt hf`) Infernix (patched build ~/opt/infernix-decide-hf, branch decide-hf-prompt) renders transformers' DECISION_PROMPT as one user turn with thinking off and
+    reads the probabilities at the trained label tokens: A-Z then a-z for a choice, A-Z for a score,
     Yes/No for a noul. Infernix's own prompt labels options 27-52 with lowercase letters that the
     adapter reads as their uppercase twins (DS-1: 1/26 correct in slots 27-52); this prompt is the
     one it was trained on. Choice and probability keys are the client's keys as sent.
@@ -16,8 +15,14 @@ sends (`src/decide.ts`, protocol "jev"). This shim adds what the adapter's model
   * A question with more than MAX_OPTIONS (52) options, past the trained labels, is asked with
     Infernix's own (ignis/Jev) prompt and labels (A-Z, a-z, 0-9, AA..., up to 256), as before
     the hf prompt existed: the adapter never saw labels past z, so treat those answers with care.
-    Each answer says which prompt it was asked with (`prompt`: "hf" or "infernix").
-  * `?prompt=infernix` asks every question with Infernix's own prompt, for comparison.
+    Each answer says which prompt it was asked with (`prompt`: "hf-prefix", "hf" or "infernix").
+  * Prefix caching: by default the shim sends `"prompt": "hf-prefix"` (Infernix branch
+    decide-hf-prefix): the same trained texts and labels with the state moved after the option list
+    and an explicit prefix-cache boundary before it, so every utterance asked about one menu resumes
+    from that menu's cached prefix instead of prefilling 2-3K tokens. The trained order puts the
+    state (the user's words) first, so it never hits the cache. `--hf-prompt hf` restores the
+    byte-exact trained order (no prefix reuse).
+  * `?prompt=infernix|hf|hf-prefix` asks every question with that prompt, for comparison.
   * `GET /v1/models` adds `max_options` (52, the trained labels) to each model and a `decide` note.
   * Base URL `/hf/v1` is an alias of the default, kept for older clients.
 
@@ -42,6 +47,7 @@ TEMPERATURE = {"noul": 1.0, "choice": 1.15, "score": 1.0}
 HF_LABELS = list(string.ascii_uppercase) + list(string.ascii_lowercase)  # the adapter's trained labels
 MAX_OPTIONS = len(HF_LABELS)  # 52: the most options one choice question may have
 UPSTREAM = ""
+HF_PROMPT = "hf-prefix"  # --hf-prompt: "hf" (trained order, no prefix reuse) or "hf-prefix" (menu first, cached)
 MODEL_ID = ""
 HOP = {"connection", "keep-alive", "transfer-encoding", "content-length", "host", "proxy-connection", "upgrade"}
 
@@ -98,13 +104,13 @@ def decide_request(body: dict, prompt: str, calibrate: bool) -> tuple[int, dict]
     questions = body.get("questions") or {}
     body = {k: v for k, v in body.items() if k not in ("model", "prompt", "questions")}  # one model; the plugin's name is a label
     wide = lambda q: isinstance(q, dict) and len(q.get("criteria") or q.get("options") or {}) > MAX_OPTIONS
-    groups = {"hf": {}, "infernix": {}}
+    groups = {prompt if prompt != "infernix" else HF_PROMPT: {}, "infernix": {}}
     for k, q in questions.items():
         if prompt != "infernix" and wide(q):
             n = len(q.get("criteria") or q.get("options") or {})
             print(f"{time.strftime('%H:%M:%S')} WARNING question {k!r} has {n} options (> {MAX_OPTIONS}): "
                   "asked with Infernix's own prompt and untrained labels", flush=True)
-        groups["infernix" if prompt == "infernix" or wide(q) else "hf"][k] = q
+        groups["infernix" if prompt == "infernix" or wide(q) else prompt][k] = q
     out: dict = {"model": MODEL_ID}
     answers: dict = {}
     usage: dict = {}
@@ -155,7 +161,8 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 return self.send_json(400, {"error": {"message": "body must be a JSON object"}})
             params = urllib.parse.parse_qs(url.query)
-            prompt = "infernix" if params.get("prompt", [""])[0] == "infernix" else "hf"
+            asked = params.get("prompt", [""])[0]
+            prompt = asked if asked in ("infernix", "hf", "hf-prefix") else HF_PROMPT
             status, res = decide_request(body, prompt, params.get("calibrate", ["1"])[0] != "0")
             if isinstance(res, dict):
                 res["shim_ms"] = round((time.perf_counter() - t0) * 1000, 1)
@@ -173,7 +180,7 @@ class Handler(BaseHTTPRequestHandler):
                 m["max_options"] = MAX_OPTIONS
             models["decide"] = {
                 "max_options": MAX_OPTIONS,
-                "labels": "A-Z, then a-z: the adapter's trained labels and prompt (Infernix /v1/decide prompt=hf)",
+                "labels": "A-Z, then a-z: the adapter's trained labels and prompt texts (Infernix /v1/decide prompt=hf-prefix: menu first, prefix-cached)",
                 "wider": "more options (up to 256) are asked with Infernix's own prompt and labels; answer.prompt says which",
                 "option_keys": "as sent: choice and probabilities use the client's keys",
                 "calibration": TEMPERATURE,
@@ -210,15 +217,17 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    global UPSTREAM, MODEL_ID
+    global UPSTREAM, MODEL_ID, HF_PROMPT
     ap = argparse.ArgumentParser()
     ap.add_argument("--upstream", default="http://127.0.0.1:8096")
     ap.add_argument("--host", default="100.73.210.77")
     ap.add_argument("--port", type=int, default=8094)
     ap.add_argument("--model-id", default="Qwen4-35B-A3B-Decision")
+    ap.add_argument("--hf-prompt", choices=("hf-prefix", "hf"), default="hf-prefix",
+                    help="Infernix prompt for questions of up to 52 options (default hf-prefix)")
     a = ap.parse_args()
-    UPSTREAM, MODEL_ID = a.upstream.rstrip("/"), a.model_id
-    print(f"decide shim on http://{a.host}:{a.port} -> {UPSTREAM}", flush=True)
+    UPSTREAM, MODEL_ID, HF_PROMPT = a.upstream.rstrip("/"), a.model_id, a.hf_prompt
+    print(f"decide shim on http://{a.host}:{a.port} -> {UPSTREAM} (prompt {HF_PROMPT})", flush=True)
     ThreadingHTTPServer((a.host, a.port), Handler).serve_forever()
 
 
