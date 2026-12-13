@@ -7,7 +7,7 @@ shim adds what the adapter's model card asks for on top:
   * the adapter's calibration temperature (decision.json: choice 1.15, noul 1.0, score 1.0),
     applied to Infernix's label probabilities (p_i ** (1/T), renormalised); the raw ones are kept
     under `raw_probabilities`;
-  * `?prompt=hf`: answer a choice question with the exact prompt the adapter was trained on
+  * `?prompt=hf` (or base URL `/hf/v1`): answer a choice question with the exact prompt the adapter was trained on
     (transformers' DECISION_PROMPT, one user turn, thinking off) through Infernix's chat endpoint,
     reading the one generated label token. Infernix does not return log probabilities, so this
     mode gives the argmax only (no probabilities). Up to 52 options (A-Z, a-z), as trained.
@@ -141,6 +141,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         url = urllib.parse.urlsplit(self.path)
         path = url.path.rstrip("/")
+        hf = path.startswith("/hf/")  # base URL http://host:8094/hf/v1 selects the trained prompt
+        if hf:
+            path = path[3:]
         if path in ("/v1/decide", "/decide", "/v1/systemone", "/v1/v1/decide"):
             t0 = time.perf_counter()
             try:
@@ -148,7 +151,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self.send_json(400, {"error": {"message": "body is not JSON"}})
             params = urllib.parse.parse_qs(url.query)
-            if params.get("prompt", [""])[0] == "hf":
+            if hf or params.get("prompt", [""])[0] == "hf":
                 status, res = decide_hf(body)
             else:
                 body.pop("model", None)  # Infernix serves one model; the plugin's name is a label

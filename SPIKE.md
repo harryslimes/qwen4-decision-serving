@@ -8,7 +8,9 @@ December 2026, GX10 (DGX Spark, GB10, 121 GiB unified memory). For the orca-voic
 - **Built:** a merged checkpoint, converted with the owner's own Infernix recipe (`qwen4_fq_combo`, the recipe behind `fq-combo.infernix` that 8093 serves). The result is a 23.0 GB artifact with exactly the same format mix and byte size as the owner's: `models/decision-fq-combo.infernix`.
 - **Infernix already speaks the plugin's protocol.** `POST /v1/decide` is TypeSafe Jev's `systemone` shape: one state, typed questions, `choice` with `criteria` keyed by option id, at most 256 options, and per-option probabilities from one prefill. The plugin's `protocol: "jev"` client works against it unchanged. A baseline run against the owner's live 8093 server (no adapter) scored 31/35 nested and 26/35 flat, at a p50 of 376 ms per step.
 - **Infernix cannot apply this LoRA at runtime.** `--lora` exists, but for Qwen4 it accepts only adapters on `lm_head` (`src/models/qwen4_exp/lora.cpp`), and it is applied at load time, not per request.
-- **Memory:** the decision server needs about 26–30 GiB. The GX10 had 14–20 GiB available, with 25 GiB already in swap. **It cannot run beside 8093**: 8093 has to stop while it runs. The owner allowed that, but this session's permission check blocked the stop (see §5). The end-to-end run with the adapter is therefore **pending**.
+- **Running now (since 2026-12-13 03:01):** Infernix on **100.73.210.77:8096** (OpenAI-compatible + `/v1/decide`) and the calibration shim on **100.73.210.77:8094**, using 25.7 GiB of GPU memory. 8093 was stopped for it by the coordinator, with the owner's approval; 28 GiB is still available.
+- **Result on the plugin's 35-utterance eval:** the adapter scored **32/35 nested** (base: 31/35), 27/35 flat (base: 26/35) and 30/35 nested16, at **358 ms p50 per step** (434 ms p90) for a 27-option, ~1,350-token question. That is a small gain over the base, not a step change. The misses left are misheard names (Lenia, snowstorm-lite, kubrick).
+- **Memory:** it cannot run beside 8093 (~32 GiB): only one of them at a time. `scripts/swap.sh to-decision | to-abliterated` switches between them.
 
 ## 1. What the adapter is
 
@@ -45,39 +47,58 @@ What Infernix does have is **native `POST /v1/decide`** (`src/serve/decide.cpp`,
 | D. vLLM, runtime LoRA on NVFP4 | ~25–30 GB + vLLM overhead | Medium–high: needs a vLLM build with Qwen4-Exp (hyper-connections, PLE n-gram, GDN) **and** LoRA on GDN `linear_attn` modules. The vLLM on this box is root's, serving bge-m3 | Exact LoRA, logprobs available. Untested whether LoRA covers GDN layers |
 | E. llama.cpp with the author's GGUF (`colesmcintosh/Qwen4-35B-A3B-Decision-GGUF`, Q4_K_M/Q8_0; client `gguf_decision_client.py`) | Q4_K_M ≈ 21 GB, Q8_0 ≈ 37 GB | Low if llama.cpp has qwen4_moe (the client says ≥ PR #33626) | Prompt and logprobs exactly as trained. Routed experts in Q4_K instead of NVFP4. Slower prefill than Infernix on GB10 |
 
-Recommendation: **A** (built). If Infernix's prompt turns out to hurt the adapter, then either a small Infernix patch giving `/v1/decide` the transformers prompt (§6), or E as the fallback.
+Recommendation: **A** (built). If Infernix's prompt turns out to hurt the adapter on other tasks (it did not on the plugin eval, §4), then either a small Infernix patch giving `/v1/decide` the transformers prompt (§6), or E as the fallback.
 
 ## 4. End-to-end status
 
-Built and ready:
+Built and running:
 
-- `models/decision-fq-combo.infernix`: the merged model in Infernix form (n-gram volume shared with the owner's: `~/opt/models/qwen4-35b/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram`).
-- `config/infernix-decision.toml`: Infernix on **100.73.210.77:8096**, model id `Qwen4-35B-A3B-Decision`, OpenAI-compatible, plus native `/v1/decide`. No vision, 64K KV, concurrency 2, thinking off.
-- `scripts/decide_shim.py`: stdlib shim on **100.73.210.77:8094** (the port the plugin's docs already use as an example). `/v1/decide` forwards to Infernix and applies the adapter's choice temperature 1.15 (raw values kept as `raw_probabilities`). `?prompt=hf` answers with the adapter's exact training prompt through chat completions (argmax only: Infernix returns no logprobs). Every other path is proxied.
-- `scripts/start.sh`, `scripts/stop.sh`: two systemd user units, `qwen4-decision-8096` and `qwen4-decision-shim-8094`. `start.sh` refuses to start with < 30 GiB available.
+- `models/decision-fq-combo.infernix`: the merged model in Infernix form. It shares the owner's n-gram volume (`~/opt/models/qwen4-35b/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram`).
+- `config/infernix-decision.toml`: Infernix on **100.73.210.77:8096**, model id `Qwen4-35B-A3B-Decision`. Serves OpenAI chat and native `/v1/decide`. No vision, 64K KV, concurrency 2. Thinking is off via `reasoning-effort = "none"`; the first start failed because `"off"` is not a valid value.
+- `scripts/decide_shim.py`: a stdlib shim on **100.73.210.77:8094**. `/v1/decide` forwards to Infernix and applies the adapter's choice temperature of 1.15; the raw values stay under `raw_probabilities`. `?prompt=hf`, or base URL `:8094/hf/v1`, answers with the adapter's exact training prompt through chat completions. That mode gives the argmax only, because Infernix returns no logprobs, and takes at most 52 options. Every other path is proxied.
+- `scripts/start.sh`, `scripts/stop.sh`: the systemd user units `qwen4-decision-8096` and `qwen4-decision-shim-8094`. `start.sh` refuses to start with less than 30 GiB available. Logs go to `logs/infernix-decision.log` and `logs/shim.log`.
 - `scripts/swap.sh to-decision | to-abliterated`: switches the 35B slot between the owner's 8093 server and the decision model.
-- `eval/tetra/`: the plugin's own eval (35 utterances, fixture from a live capture), copied from fedora; run with `--protocol jev`.
+- `eval/tetra/`: the plugin's own eval runner and fixture (35 utterances), copied from fedora.
 
-Measured so far: **baseline without the adapter**, through Infernix's native `/v1/decide` on the owner's live 8093 (abliterated Qwen4-35B-A3B, the same weights minus the LoRA, plus the refusal cut), concurrency 1:
+### Measurements
 
-| Map | Accuracy | Step p50 / p90 | Utterance p50 / p90 |
+The plugin's `eval/run.ts`, run with `--protocol jev` at concurrency 1. Results are in `eval/tetra/eval/results/`.
+
+| Model / prompt | nested (27 root options) | flat (74 options) | nested16 (≤ 16 options) | Step p50 / p90, nested |
+|---|---|---|---|---|
+| Base (8093, abliterated, no adapter), Infernix decide prompt | 31/35 | 26/35 | – | 376 / 454 ms |
+| **Decision adapter**, Infernix decide prompt + T=1.15 (`:8094/v1`) | **32/35** | 27/35 | 30/35 | **358 / 434 ms** |
+| Decision adapter, trained HF prompt, argmax only (`:8094/hf/v1`) | 20/35, plus 15 errors* | n/a (> 52) | 29/35 | 295 / 330 ms |
+| deepseek-v4-flash, thinking off, via LiteLLM (tetra SPIKE) | 34/35 | 34/35 | – | 707 / 1108 ms |
+
+\* All 15 errors are second steps into "All workspaces", which has 58 options. That is above the adapter's 52 labels, so the shim refuses them; every step that fit was answered correctly (20/20). With menus capped at 16 options, the trained prompt (29/35) and Infernix's prompt (30/35) score about the same. **On this eval, the prompt mismatch costs no measurable accuracy.**
+
+Adapter misses, nested:
+- "go to snow storm light" → snowstorm, not snowstorm-lite.
+- "uh open the lenny a project" → none (expected misc/Lenia).
+- "um open kubrick the video one" → snomed/llm-chain-entity-extraction.
+
+Flat adds misses on picopedia, audiobook, gemma12, onnx and generation-interface. With 74 options, every label past `z` (0–9, then AA…) is one the adapter never trained on.
+
+Sample root-level decisions, with calibrated probabilities (top 3), a ~1,350-token prompt and a cold cache:
+
+| Said | Top answers | answer_mass | Latency |
 |---|---|---|---|
-| nested (27 root options) | **31/35 (89 %)** | 376 / 454 ms | 385 / 829 ms |
-| flat (74 options) | 26/35 (74 %) | 505 / 709 ms | 505 / 709 ms |
+| "show me the, uh, the git changes" | source control 0.970, this workspace 0.006, ports 0.003 | 0.999 | 355 ms |
+| "what's the weather like tomorrow" | **None** 0.900, this workspace 0.025, ports 0.017 | 0.993 | 336 ms |
+| "go to snow storm light" | All workspaces (menu) 0.828, None 0.106, ports 0.021 | 0.982 | 338 ms |
+| "um open the uh the file explorer" | explorer 0.972, left sidebar 0.008, this workspace 0.005 | 0.999 | 332 ms |
 
-For comparison, from the tetra SPIKE: deepseek-v4-flash, thinking off, via LiteLLM: 34/35 nested at 707 ms p50 per step.
+A 125-token, 3-option question takes about 180 ms through the shim, and prefill runs at about 4K tokens/s. The prefix cache does not help across steps here. The utterance sits before the options in the prompt, so each step's prompt already differs from the base's near the start.
 
-Nested misses (base): "snow storm light" → snowstorm (not -lite); "lenny a" → none (expected misc/Lenia); "onyx runtime" → snowstorm; "tell the agent to run the tests again" → snowstorm (expected none).
+### How to use it
 
-Example response (8093, base):
-```json
-{"answers":{"next":{"type":"choice","choice":"o0","probabilities":{"o0":0.953,"o1":0.003,"o2":0.044},"confidence":0.953,"answer_mass":0.99994}},
- "usage":{"input_tokens":125,"computed_prefill_tokens":125}}
-```
+- Plugin settings: `decisionProtocol: "jev"`, `decisionUrl: "http://100.73.210.77:8094/v1"`. The shim ignores `decisionModel`.
+- Infernix can also be called directly at `:8096/v1` with model `Qwen4-35B-A3B-Decision`, but then its probabilities are not calibrated.
+- OpenAI-compatible chat is at `http://100.73.210.77:8096/v1/chat/completions`.
+- Neither port has an API key, so anyone on the tailnet can reach both.
 
-**Pending, blocked on stopping 8093:** the same eval against the merged decision model (shim on 8094, native and `?prompt=hf`), and latency.
-
-## 5. What has to stop
+## 5. What had to stop (it is stopped now)
 
 | Process | Memory | Why |
 |---|---|---|
@@ -98,8 +119,8 @@ Do **not** use `~/opt/start-qwen4-35b-abliterated.sh` to restore it: that script
 
 ## 6. Open issues and what the owner needs to decide
 
-1. **Swap 8093 for the decision model?** They can't run together. `scripts/swap.sh to-decision` / `to-abliterated` makes it one command each way. LiteLLM's 8093 entry would be down while the decision model runs.
-2. **Prompt mismatch.** Infernix's `/v1/decide` uses ignis's JSON prompt and noul labels A/B. The adapter was trained on transformers' `DECISION_PROMPT` with Yes/No. The shim's `?prompt=hf` gives the trained prompt, but argmax only. To get trained prompt **and** probabilities, either patch Infernix (a `prompt: "hf"` request field in `decide_messages`, about 40 lines in `src/serve/decide.cpp`, plus a full rebuild of a separate clone) or use the GGUF on llama.cpp (option E).
+1. **Keep the decision model running, or bring 8093 back?** Right now the decision model is up and 8093 is down, so LiteLLM's 8093 entry fails until it is restored. The two can't run together. `scripts/swap.sh to-decision` / `to-abliterated` makes it one command each way. LiteLLM's 8093 entry would be down while the decision model runs.
+2. **Prompt mismatch (measured: no visible cost on this eval).** Infernix's `/v1/decide` uses ignis's JSON prompt and noul labels A/B. The adapter was trained on transformers' `DECISION_PROMPT` with Yes/No. The shim's `?prompt=hf` gives the trained prompt, but argmax only. To get trained prompt **and** probabilities, either patch Infernix (a `prompt: "hf"` request field in `decide_messages`, about 40 lines in `src/serve/decide.cpp`, plus a full rebuild of a separate clone) or use the GGUF on llama.cpp (option E).
 3. **More than 52 options.** The adapter's labels stop at `z`. Infernix carries on with 0–9 and AA–ZZ, untrained for this adapter. Keep the plugin's menus at ≤ 52 options (it already nests; `maxOptions` in `buildMap`), or have the shim split a larger list into rounds.
 4. **The model is big for the job.** A 35B on the GX10 costs ~30 GiB and 0.4–0.5 s per step through Infernix's decide (prefill of a ~1–3K-token prompt). The tetra SPIKE's plan (a 0.5–1.7B distilled decision model) remains the long-term answer; this adapter is a good teacher and labeller for it.
 5. **Disk:** `models/` holds 47 GB (merged HF shards 24 GB, which can be deleted once the artifact is accepted; artifact 23 GB).

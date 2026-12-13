@@ -1,0 +1,390 @@
+{
+ "summary": {
+  "model": "Qwen4-35B-A3B-Decision",
+  "variant": "nested",
+  "extra": null,
+  "cases": 35,
+  "correct": 20,
+  "accuracy": 0.5714285714285714,
+  "errors": 15,
+  "meanSteps": 1.0285714285714285,
+  "rootOptions": 27,
+  "stepMs": {
+   "p50": 295,
+   "p90": 330,
+   "mean": 304
+  },
+  "utteranceMs": {
+   "p50": 295,
+   "p90": 333
+  }
+ },
+ "rows": [
+  {
+   "said": "um can you open the uh the file explorer",
+   "expected": "Toggle explorer sidebar",
+   "got": "Toggle explorer sidebar",
+   "ok": true,
+   "result": "action",
+   "path": [
+    "cmd:sidebar.explorer.toggle (27 opts, 346 ms)"
+   ]
+  },
+  {
+   "said": "show me the, uh, the git changes",
+   "expected": "Toggle source control sidebar",
+   "got": "Toggle source control sidebar",
+   "ok": true,
+   "result": "action",
+   "path": [
+    "cmd:sidebar.sourceControl.toggle (27 opts, 297 ms)"
+   ]
+  },
+  {
+   "said": "go back to where I was before",
+   "expected": "Back worktree history",
+   "got": "Back worktree history",
+   "ok": true,
+   "result": "action",
+   "path": [
+    "cmd:worktree.history.back (27 opts, 294 ms)"
+   ]
+  },
+  {
+   "said": "uh open the task list please",
+   "expected": "View tasks",
+   "got": "View tasks",
+   "ok": true,
+   "result": "action",
+   "path": [
+    "cmd:view.tasks (27 opts, 291 ms)"
+   ]
+  },
+  {
+   "said": "I wanna see the ports like what's running on local host",
+   "expected": "Toggle ports sidebar",
+   "got": "Toggle ports sidebar",
+   "ok": true,
+   "result": "action",
+   "path": [
+    "cmd:sidebar.ports.toggle (27 opts, 290 ms)"
+   ]
+  },
+  {
+   "said": "search uh search in the files for",
+   "expected": "Toggle search sidebar",
+   "got": "Toggle search sidebar",
+   "ok": true,
+   "result": "action",
+   "path": [
+    "cmd:sidebar.search.toggle (27 opts, 295 ms)"
+   ]
+  },
+  {
+   "said": "can you bring up the board the uh the kanban thing",
+   "expected": "Workspace open board",
+   "got": "Workspace open board",
+   "ok": true,
+   "result": "action",
+   "path": [
+    "cmd:workspace.openBoard (27 opts, 291 ms)"
+   ]
+  },
+  {
+   "said": "hide the side bar, the left one",
+   "expected": "Toggle left sidebar",
+   "got": "Toggle left sidebar",
+   "ok": true,
+   "result": "action",
+   "path": [
+    "cmd:sidebar.left.toggle (27 opts, 291 ms)"
+   ]
+  },
+  {
+   "said": "check the see eye the checks for this PR",
+   "expected": "Toggle checks sidebar",
+   "got": "Toggle checks sidebar",
+   "ok": true,
+   "result": "action",
+   "path": [
+    "cmd:sidebar.checks.toggle (27 opts, 293 ms)"
+   ]
+  },
+  {
+   "said": "go to the, no wait, open the tasks",
+   "expected": "View tasks",
+   "got": "View tasks",
+   "ok": true,
+   "result": "action",
+   "path": [
+    "cmd:view.tasks (27 opts, 288 ms)"
+   ]
+  },
+  {
+   "said": "go to snow storm light",
+   "expected": "snomed/snowstorm-lite (master)",
+   "got": "none",
+   "ok": false,
+   "result": "error",
+   "error": "unknown option undefined",
+   "path": [
+    "menu:workspaces (27 opts, 286 ms)"
+   ]
+  },
+  {
+   "said": "take me to the uh pico pedia master branch",
+   "expected": "tools/picopedia (master)",
+   "got": "tools/picopedia (master)",
+   "ok": true,
+   "result": "action",
+   "path": [
+    "ws:3ecd6760-1953-41fa-9b00-fe0e4882951e::/home/jc230/Projects_WSL2/tools/picopedia (27 opts, 329 ms)"
+   ]
+  },
+  {
+   "said": "um open the audio book voice pipeline",
+   "expected": "voice/audiobook-voice-pipeline",
+   "got": "voice/audiobook-voice-pipeline",
+   "ok": true,
+   "result": "action",
+   "path": [
+    "ws:8433f843-b158-4228-a9a8-5b5f781c2a00::/home/jc230/Projects_WSL2/voice/audiobook-voice-pipeline (27 opts, 288 ms)"
+   ]
+  },
+  {
+   "said": "switch to gemma twelve voice chat",
+   "expected": "voice/gemma12-voice-chat",
+   "got": "voice/gemma12-voice-chat",
+   "ok": true,
+   "result": "action",
+   "path": [
+    "ws:538d3e32-d53e-4050-bd51-d2363515acd1::/home/jc230/Projects_WSL2/voice/gemma12-voice-chat (27 opts, 289 ms)"
+   ]
+  },
+  {
+   "said": "uh open the lenny a project",
+   "expected": "misc/Lenia (master)",
+   "got": "none",
+   "ok": false,
+   "result": "error",
+   "error": "unknown option undefined",
+   "path": [
+    "menu:workspaces (27 opts, 287 ms)"
+   ]
+  },
+  {
+   "said": "go to the writing graph assistant the agentic graph view one",
+   "expected": "writing/ai-writing-graph-assistant (feat/agentic-graph-view)",
+   "got": "none",
+   "ok": false,
+   "result": "error",
+   "error": "unknown option undefined",
+   "path": [
+    "menu:workspaces (27 opts, 330 ms)"
+   ]
+  },
+  {
+   "said": "the um addressee identification branch",
+   "expected": "writing/ai-writing-graph-assistant (feature/addressee-identification)",
+   "got": "none",
+   "ok": false,
+   "result": "error",
+   "error": "unknown option undefined",
+   "path": [
+    "menu:workspaces (27 opts, 328 ms)"
+   ]
+  },
+  {
+   "said": "open the onyx runtime project",
+   "expected": "inference/onnx_runtime",
+   "got": "none",
+   "ok": false,
+   "result": "error",
+   "error": "unknown option undefined",
+   "path": [
+    "menu:workspaces (27 opts, 329 ms)"
+   ]
+  },
+  {
+   "said": "go to plato's key",
+   "expected": "interpretability/platos-key",
+   "got": "none",
+   "ok": false,
+   "result": "error",
+   "error": "unknown option undefined",
+   "path": [
+    "menu:workspaces (27 opts, 329 ms)"
+   ]
+  },
+  {
+   "said": "take me to the, um, refusal bypass, bypasser thing",
+   "expected": "research/refusal-bypasser",
+   "got": "none",
+   "ok": false,
+   "result": "error",
+   "error": "unknown option undefined",
+   "path": [
+    "menu:workspaces (27 opts, 330 ms)"
+   ]
+  },
+  {
+   "said": "um open kubrick the video one",
+   "expected": "video/kubrick (main)",
+   "got": "none",
+   "ok": false,
+   "result": "error",
+   "error": "unknown option undefined",
+   "path": [
+    "menu:workspaces (27 opts, 331 ms)"
+   ]
+  },
+  {
+   "said": "go to the snow storm m c p server workspace",
+   "expected": "snowstorm-mcp",
+   "got": "none",
+   "ok": false,
+   "result": "error",
+   "error": "unknown option undefined",
+   "path": [
+    "menu:workspaces (27 opts, 327 ms)"
+   ]
+  },
+  {
+   "said": "open L M eval harness",
+   "expected": "research/lm-evaluation-harness (main)",
+   "got": "none",
+   "ok": false,
+   "result": "error",
+   "error": "unknown option undefined",
+   "path": [
+    "menu:workspaces (27 opts, 327 ms)"
+   ]
+  },
+  {
+   "said": "the hybrid search one for snow med",
+   "expected": "snomed/snomed-hybrid-search (main)",
+   "got": "none",
+   "ok": false,
+   "result": "error",
+   "error": "unknown option undefined",
+   "path": [
+    "menu:workspaces (27 opts, 329 ms)"
+   ]
+  },
+  {
+   "said": "go to quen three point eight flash next testing",
+   "expected": "inference/qwen3-8-flash-next-testing",
+   "got": "none",
+   "ok": false,
+   "result": "error",
+   "error": "unknown option undefined",
+   "path": [
+    "menu:workspaces (27 opts, 330 ms)"
+   ]
+  },
+  {
+   "said": "uh the catalog uh project survey",
+   "expected": "catalog/project-survey",
+   "got": "catalog/project-survey",
+   "ok": true,
+   "result": "action",
+   "path": [
+    "ws:d68716e3-15d8-4ec2-bfc2-ffa71c79abc5::/home/jc230/tools/project-survey (27 opts, 329 ms)"
+   ]
+  },
+  {
+   "said": "rag lens, the new version",
+   "expected": "interpretability/raglens-new-version (main)",
+   "got": "none",
+   "ok": false,
+   "result": "error",
+   "error": "unknown option undefined",
+   "path": [
+    "menu:workspaces (27 opts, 291 ms)"
+   ]
+  },
+  {
+   "said": "medical embeddings please",
+   "expected": "medical-embeddings",
+   "got": "none",
+   "ok": false,
+   "result": "error",
+   "error": "unknown option undefined",
+   "path": [
+    "menu:workspaces (27 opts, 328 ms)"
+   ]
+  },
+  {
+   "said": "open the governor branch chat",
+   "expected": "Orca governor branch",
+   "got": "Orca governor branch",
+   "ok": true,
+   "result": "action",
+   "path": [
+    "menu:chats (27 opts, 326 ms)",
+    "chat:040e3541-ad13-4dcf-91a1-c5a2c230a753 (4 opts, 141 ms)"
+   ]
+  },
+  {
+   "said": "what's the weather like tomorrow",
+   "expected": "none",
+   "got": "none",
+   "ok": true,
+   "result": "none",
+   "path": [
+    "ctl:none (27 opts, 287 ms)"
+   ]
+  },
+  {
+   "said": "um tell the agent to run the tests again",
+   "expected": "none",
+   "got": "none",
+   "ok": true,
+   "result": "none",
+   "path": [
+    "ctl:none (27 opts, 289 ms)"
+   ]
+  },
+  {
+   "said": "so yeah I think that's, that's fine, thanks",
+   "expected": "none",
+   "got": "none",
+   "ok": true,
+   "result": "none",
+   "path": [
+    "ctl:none (27 opts, 291 ms)"
+   ]
+  },
+  {
+   "said": "uh open the haiku site workspace",
+   "expected": "none",
+   "got": "none",
+   "ok": false,
+   "result": "error",
+   "error": "unknown option undefined",
+   "path": [
+    "menu:workspaces (27 opts, 287 ms)"
+   ]
+  },
+  {
+   "said": "go to the generation, um, the generation interface",
+   "expected": "generation-interface",
+   "got": "generation-interface",
+   "ok": true,
+   "result": "action",
+   "path": [
+    "ws:3ecd6760-1953-41fa-9b00-fe0e4882951e::/home/jc230/orca/workspaces/picopedia/nudibranch (27 opts, 330 ms)"
+   ]
+  },
+  {
+   "said": "switch to the voice nav plugin spike",
+   "expected": "none",
+   "got": "none",
+   "ok": true,
+   "result": "none",
+   "path": [
+    "ctl:none (27 opts, 287 ms)"
+   ]
+  }
+ ]
+}
