@@ -10,6 +10,9 @@ R=$(cd "$(dirname "$0")/.." && pwd)
 # Prefix caching: the build in ~/opt/infernix-src-decide-prefix adds "prompt": "hf-prefix" (menu
 # first, cached; infernix/0002-decide-hf-prefix.patch), which the shim sends by default. Roll back
 # with INFERNIX_DIR=~/opt/infernix-decide-hf and the shim's --hf-prompt hf (see README, Rollback).
+# cache_boundary_after (a boundary after voice-nav's stable options too): Infernix bfa1dfa2, branch
+# decide-cache-boundary, same build dir; the previous binary is build-native/apps/infernix-serve.d01b1650
+# (BIN=... scripts/start.sh to roll back; see README, Rollback).
 INFERNIX_DIR=${INFERNIX_DIR:-$HOME/opt/infernix-src-decide-prefix}
 BIN=${BIN:-$INFERNIX_DIR/build-native/apps/infernix-serve}
 avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
