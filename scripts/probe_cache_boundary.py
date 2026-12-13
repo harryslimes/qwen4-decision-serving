@@ -74,6 +74,7 @@ def main() -> None:
     log = Path(a.log)
     start = log.stat().st_size
     ok = 0
+    wall, served = [], []
     t_run = time.time()
     for i in range(a.n):
         options = {**STABLE, **tail_for(i + int(t_run) % 100000)}
@@ -84,8 +85,13 @@ def main() -> None:
             body["cache_boundary_after"] = a.boundary
         req = urllib.request.Request(a.url.rstrip("/") + "/decide", data=json.dumps(body).encode(),
                                      headers={"content-type": "application/json"})
+        t0 = time.perf_counter()
         with urllib.request.urlopen(req, timeout=120) as r:
-            ans = json.loads(r.read())["answers"]["action"]
+            res = json.loads(r.read())
+        wall.append((time.perf_counter() - t0) * 1000)
+        if "latency_ms" in res:  # GLiDE (glide/decide_shim.py): server-side time, no generation, so its TTFT
+            served.append(res["latency_ms"])
+        ans = res["answers"]["action"]
         ok += ans.get("choice") == want
     time.sleep(0.5)
     with log.open("rb") as f:
@@ -107,12 +113,17 @@ def main() -> None:
     ttft = sorted(r[2] for r in rows)
     p = lambda q: ttft[min(len(ttft) - 1, int(q * len(ttft)))]
     hits = sum(r[1] > 0 for r in rows)
+    if served:  # no Infernix log lines for this server: TTFT from the responses
+        rows, foreign, prompt, cached, hits = [(0, 0, t) for t in served], 0, 0, 0, 0
+        ttft = sorted(served)
+    pw = lambda q: round(sorted(wall)[min(len(wall) - 1, int(q * len(wall)))], 1)
     print(json.dumps({
         "boundary": a.boundary, "requests": a.n, "logged": len(rows), "other_requests_meanwhile": foreign, "correct": ok,
         "cache_hit_pct": round(100 * cached / prompt, 1) if prompt else None,
         "requests_with_hit": hits, "prompt_tokens_mean": round(prompt / len(rows), 1) if rows else None,
         "ttft_p50_ms": p(0.5) if ttft else None, "ttft_p95_ms": p(0.95) if ttft else None,
         "ttft_mean_ms": round(statistics.mean(ttft), 1) if ttft else None,
+        "client_p50_ms": pw(0.5), "client_p95_ms": pw(0.95),
     }))
 
 

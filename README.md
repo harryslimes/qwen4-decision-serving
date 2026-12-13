@@ -7,6 +7,8 @@ Two services, see `scripts/start.sh`:
 - **Infernix** on `100.73.210.77:8096` (OpenAI-compatible, plus its native `POST /v1/decide`).
 - **`scripts/decide_shim.py`** on `100.73.210.77:8094`: the public endpoint. It answers `/v1/decide`, and proxies everything else to Infernix.
 
+Alternative model: `glide/` serves fastino/GLiDE-2B beside these, on `100.73.210.77:8099/v1` (same API, see `glide/README.md`).
+
 ## `POST /v1/decide`
 
 Request: `{ model, state, questions: { <name>: { type: 'choice' | 'noul' | 'score', instructions, criteria } } }`.
