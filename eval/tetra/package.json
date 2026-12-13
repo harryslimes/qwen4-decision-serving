@@ -1,0 +1,13 @@
+{
+  "name": "voice-nav",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p .",
+    "eval": "node --experimental-strip-types eval/run.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}

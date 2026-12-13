@@ -1,0 +1,6 @@
+.venv/
+models/
+adapter/adapter_model.safetensors
+adapter/.cache/
+logs/
+__pycache__/

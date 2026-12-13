@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Start the decision model: Infernix on 100.73.210.77:8096 (OpenAI-compatible + native /v1/decide)
+# and the calibration shim on 100.73.210.77:8094 (/v1/decide with T=1.15, everything else proxied).
+# Needs ~30 GB free: the owner's 8093 server (Qwen4-35B-A3B-abliterated) must be stopped first.
+set -euo pipefail
+R=$(cd "$(dirname "$0")/.." && pwd)
+BIN=${BIN:-$HOME/opt/infernix-qablate/build-native/apps/infernix-serve}
+avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
+[ "$avail" -ge 30 ] || { echo "only ${avail} GiB available; need ~30 (stop 8093 first: scripts/swap.sh to-decision)" >&2; exit 1; }
+systemd-run --user --unit=qwen4-decision-8096 --working-directory="$HOME/opt/infernix-qablate" \
+  -E INFERNIX_EXPERTS_ON_GPU=1 -E INFERNIX_DRAFT_EXPERT_PRUNE=0 -E INFERNIX_TMP_NGRAM_PARALLEL_GATHER=1 \
+  /bin/sh -c 'exec "$0" --config "$1" >> "$2" 2>&1 < /dev/null' "$BIN" "$R/config/infernix-decision.toml" "$R/logs/infernix-decision.log"
+systemd-run --user --unit=qwen4-decision-shim-8094 \
+  /bin/sh -c 'exec "$0" -I "$1" --upstream http://100.73.210.77:8096 --host 100.73.210.77 --port 8094 >> "$2" 2>&1 < /dev/null' \
+  /usr/bin/python3 "$R/scripts/decide_shim.py" "$R/logs/shim.log"
+echo "starting; wait for: curl -s http://100.73.210.77:8096/health"

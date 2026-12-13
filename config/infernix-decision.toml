@@ -1,0 +1,23 @@
+# Qwen4-35B-A3B-Decision on Infernix: the decision LoRA merged into the RadixArk NVFP4 checkpoint
+# (exact, BF16 modules) and converted with the owner's qwen4_fq_combo recipe. Same engine as the
+# abliterated server (~/opt/infernix-qablate), no ablation, no vision, lean KV (decisions are short).
+model = "/home/jc2301/Projects/qwen4-decision-serving/models/decision-fq-combo.infernix"
+ngram-volume = "/home/jc2301/opt/models/qwen4-35b/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram"
+kv-dtype = "int8"
+
+[serve]
+vision = false
+expert-a4-activations = false
+ngram-residency = "volume"
+ngram-cache-mib = 2048
+temperature = 0.0
+prefill-chunk = 16384
+kv-capacity = 65536
+default-max-tokens = 4096
+reasoning-effort = "off"
+host-context-mib = 1024
+max-context = 32768
+max-concurrency = 2
+host = "100.73.210.77"
+port = 8096
+model-id = "Qwen4-35B-A3B-Decision"

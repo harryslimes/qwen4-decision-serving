@@ -1,0 +1,35 @@
+model = "/home/jc2301/opt/models/radixark-35b-infernix/hybrids/fq-combo.infernix"
+ngram-volume = "/home/jc2301/opt/models/qwen4-35b/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram"
+kv-dtype = "int8"
+spec = "dflash2"
+draft-tokens = "auto"
+lm-head-draft = true
+draft-model = "/home/jc2301/opt/models/qwen4-35b-dflash2-fork/Qwen4-35B-A3B-DFlash2-Infernix.infernix"
+
+[serve]
+vision = true
+expert-a4-activations = false
+
+ablate = "/home/jc2301/opt/models/qwen4-35b-ablation/v2/refusal-cut-v1.json"
+ngram-residency = "volume"
+ngram-cache-mib = 2048
+ngram-draft-tokens = 31
+ngram-min-match = 8
+temperature = 1.0
+top-p = 0.95
+min-p = 0.0
+top-k = 20
+prefill-chunk = 16384
+kv-capacity = 524288
+default-max-tokens = 32768
+preserve-thinking = true
+restore-tool-reasoning = true
+reasoning-effort = "high"
+reasoning-loop = "conclude"
+host-context-mib = 4096
+tolerant-tool-calls = true
+max-context = 262144
+max-concurrency = 2
+host = "100.73.210.77"
+port = 8093
+model-id = "Qwen4-35B-A3B-abliterated"
