@@ -4,13 +4,22 @@ Infernix already serves `POST /v1/decide` in the Jev/systemone wire shape that t
 plugin sends (`src/decide.ts`, protocol "jev"), so the plugin can talk to Infernix directly. This
 shim adds what the adapter's model card asks for on top:
 
-  * the adapter's calibration temperature (decision.json: choice 1.15, noul 1.0, score 1.0),
-    applied to Infernix's label probabilities (p_i ** (1/T), renormalised); the raw ones are kept
-    under `raw_probabilities`;
-  * `?prompt=hf` (or base URL `/hf/v1`): answer a choice question with the exact prompt the adapter was trained on
-    (transformers' DECISION_PROMPT, one user turn, thinking off) through Infernix's chat endpoint,
-    reading the one generated label token. Infernix does not return log probabilities, so this
-    mode gives the argmax only (no probabilities). Up to 52 options (A-Z, a-z), as trained.
+  * Choice questions are answered with the exact prompt the adapter was trained on (transformers'
+    DECISION_PROMPT: `A. key: desc` lines, labels A-Z then a-z, one user turn, thinking off) through
+    Infernix's chat endpoint, reading the one generated label token. Infernix's own /v1/decide
+    labels options 27-52 with lowercase letters that the model reads as their uppercase twins
+    (DS-1: 1/26 correct in slots 27-52, against 26/26 for this prompt). The shim does the labelling
+    itself, so the labels are the trained ones and the client's keys come back unchanged.
+    Infernix returns no log probabilities, so a choice answer has `choice` and `label` only: no
+    `probabilities` or `confidence`. `?prompt=infernix` restores the Infernix path for choice
+    questions (it has probabilities, and the calibration temperature below applies to them).
+  * Other question types (noul, score) go to Infernix's /v1/decide. Their probabilities get the
+    adapter's calibration temperature (decision.json: noul 1.0, score 1.0), applied to the label
+    probabilities (p_i ** (1/T), renormalised); the raw ones are kept under `raw_probabilities`.
+  * More than MAX_OPTIONS (52) options in a choice question is HTTP 400 with
+    `{error: {code: "too_many_options", max: 52}}`. Nothing is truncated or relabelled.
+  * `GET /v1/models` adds `max_options` (52) to each model and `decide` with the option limit.
+  * Base URL `/hf/v1` is an alias of the default, kept for older clients.
 
 Every other path is passed through to Infernix unchanged (OpenAI / Anthropic endpoints).
 
@@ -30,7 +39,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TEMPERATURE = {"noul": 1.0, "choice": 1.15, "score": 1.0}
-HF_LABELS = list(string.ascii_uppercase) + list(string.ascii_lowercase)
+HF_LABELS = list(string.ascii_uppercase) + list(string.ascii_lowercase)  # the adapter's trained labels
+MAX_OPTIONS = len(HF_LABELS)  # 52: the most options one choice question may have
 UPSTREAM = ""
 MODEL_ID = ""
 HOP = {"connection", "keep-alive", "transfer-encoding", "content-length", "host", "proxy-connection", "upgrade"}
@@ -92,13 +102,23 @@ def post(path: str, body: dict, timeout: float = 120) -> tuple[int, dict]:
             return e.code, {"error": {"message": raw.decode(errors="replace")}}
 
 
+def too_many_options(body: dict) -> dict | None:
+    """The 400 body for a choice question with more options than the labels cover, else None."""
+    for qid, q in (body.get("questions") or {}).items():
+        if not isinstance(q, dict) or q.get("type") != "choice":
+            continue
+        criteria = q.get("criteria") or q.get("options") or {}
+        n = len(criteria)
+        if n > MAX_OPTIONS:
+            return {"error": {"code": "too_many_options", "max": MAX_OPTIONS, "question": qid,
+                              "message": f"question {qid!r} has {n} options; this server answers at most {MAX_OPTIONS}"}}
+    return None
+
+
 def decide_hf(body: dict) -> tuple[int, dict]:
     answers = {}
     usage = {"input_tokens": 0}
     for qid, q in body.get("questions", {}).items():
-        if q.get("type") != "choice":
-            answers[qid] = {"type": "error", "code": "unsupported", "message": "prompt=hf serves choice questions only"}
-            continue
         try:
             prompt, opts = hf_prompt(body.get("state"), q)
         except ValueError as e:
@@ -118,6 +138,31 @@ def decide_hf(body: dict) -> tuple[int, dict]:
         else:
             answers[qid] = {"type": "error", "code": "off_label", "message": f"model wrote {token!r}"}
     return 200, {"model": MODEL_ID, "prompt": "hf", "answers": answers, "usage": usage}
+
+
+def decide_request(body: dict, infernix: bool, calibrate: bool) -> tuple[int, dict]:
+    """Choice questions through the trained prompt, the rest through Infernix (all of them if infernix)."""
+    questions = body.get("questions") or {}
+    trained = {} if infernix else {k: q for k, q in questions.items() if isinstance(q, dict) and q.get("type") == "choice"}
+    rest = {k: q for k, q in questions.items() if k not in trained}
+    out: dict = {"model": MODEL_ID}
+    answers: dict = {}
+    if trained:
+        status, res = decide_hf({**body, "questions": trained})
+        if status != 200:
+            return status, res
+        answers.update(res["answers"])
+        out["usage"] = res["usage"]
+    if rest:
+        body = {k: v for k, v in body.items() if k != "model"}  # Infernix serves one model; the plugin's name is a label
+        status, res = post("/v1/decide", {**body, "questions": rest})
+        if status != 200:
+            return status, res
+        out.update({k: v for k, v in res.items() if k != "answers"})
+        for k, a in res.get("answers", {}).items():
+            answers[k] = recalibrate(a, TEMPERATURE.get(a.get("type"), 1.0)) if calibrate else a
+    out["answers"] = {k: answers[k] for k in questions if k in answers}
+    return 200, out
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -150,19 +195,35 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(self.body() or b"{}")
             except ValueError:
                 return self.send_json(400, {"error": {"message": "body is not JSON"}})
+            if not isinstance(body, dict):
+                return self.send_json(400, {"error": {"message": "body must be a JSON object"}})
+            err = too_many_options(body)
+            if err is not None:
+                return self.send_json(400, err)
             params = urllib.parse.parse_qs(url.query)
-            if hf or params.get("prompt", [""])[0] == "hf":
-                status, res = decide_hf(body)
-            else:
-                body.pop("model", None)  # Infernix serves one model; the plugin's name is a label
-                status, res = post("/v1/decide", body)
-                if status == 200 and params.get("calibrate", ["1"])[0] != "0":
-                    res["answers"] = {k: recalibrate(a, TEMPERATURE.get(a.get("type"), 1.0)) for k, a in res.get("answers", {}).items()}
-            res["shim_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+            infernix = params.get("prompt", [""])[0] == "infernix"
+            status, res = decide_request(body, infernix, params.get("calibrate", ["1"])[0] != "0")
+            if isinstance(res, dict):
+                res["shim_ms"] = round((time.perf_counter() - t0) * 1000, 1)
             return self.send_json(status, res)
         return self.proxy()
 
     def do_GET(self):
+        if urllib.parse.urlsplit(self.path).path.rstrip("/") == "/v1/models":
+            try:
+                with urllib.request.urlopen(UPSTREAM + "/v1/models", timeout=60) as r:
+                    models = json.loads(r.read())
+            except (OSError, ValueError):
+                return self.proxy()
+            for m in models.get("data", []):
+                m["max_options"] = MAX_OPTIONS
+            models["decide"] = {
+                "max_options": MAX_OPTIONS,
+                "labels": "A-Z, then a-z (the adapter's trained labels, one token each)",
+                "option_keys": "as sent: choice and probabilities use the client's keys",
+                "too_many_options": "HTTP 400 {error: {code: too_many_options, max}}",
+            }
+            return self.send_json(200, models)
         return self.proxy()
 
     def do_DELETE(self):
